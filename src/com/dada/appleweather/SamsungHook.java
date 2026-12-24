@@ -451,6 +451,26 @@ final class SamsungHook {
         return (cur != null && cur.has("tempC")) ? snap : null;
     }
 
+    // v7.1.25: snapshot daily is in location timezone (Asia/Urumqi
+    // +06); at 01:37 Shanghai daily[0] is still yesterday (+06).
+    // Homepage top high/low used daily[0] (-8/-17) while the
+    // \u4eca\u5929 row showed daily[1] (-12/-18): same screen, two
+    // different days. Pick the entry matching the system date.
+    private static JSONObject todayDaily(JSONArray daily) {
+        if (daily == null || daily.length() == 0) return null;
+        String today = java.time.LocalDate.now(
+                java.time.ZoneId.systemDefault()).toString();
+        for (int i = 0; i < daily.length(); i++) {
+            JSONObject d = daily.optJSONObject(i);
+            if (d == null) continue;
+            String t = d.optString("time", "");
+            if (t.length() >= 10 && t.substring(0, 10).equals(today)) {
+                return d;
+            }
+        }
+        return daily.optJSONObject(0);
+    }
+
     private static void injectDetail(Object state) {
         Object loc = Util.get(state, "locationInfoState");
         String locCls = loc == null ? "" : loc.getClass().getName();
@@ -477,7 +497,7 @@ final class SamsungHook {
         // v2.0 (user): Apple daily high/low here too, align with iPhone
         // (supersedes v1.9 keep-native-range).
         if (daily != null && daily.length() > 0) {
-            JSONObject d0 = daily.optJSONObject(0);
+            JSONObject d0 = todayDaily(daily);
             if (d0 != null) {
                 if (d0.has("maxC")) {
                     Util.set(state, "maxTemp",
@@ -851,7 +871,7 @@ final class SamsungHook {
             String rise = aqiCap == null ? "" : aqiCap.optString("idx_13_text", "");
             String set = aqiCap == null ? "" : aqiCap.optString("idx_14_text", "");
             JSONObject d0 = daily != null && daily.length() > 0
-                    ? daily.optJSONObject(0) : null;
+                    ? todayDaily(daily) : null;
             if (rise.isEmpty() && d0 != null) rise = localTime(d0.optString("sunrise", ""));
             if (set.isEmpty() && d0 != null) set = localTime(d0.optString("sunset", ""));
             row(h, "日出", rise);
@@ -907,9 +927,11 @@ final class SamsungHook {
                 tileVal = aqiCap.optDouble("idx_" + tileType, Double.NaN);
                 if (!Double.isNaN(tileVal)) {
                     if (kind.equals("wind")) {
-                        double lv = aqiCap.optDouble("idx_18_level", -1);
-                        bigVal = (lv >= 0 ? Math.round(lv)
-                                : windLevel(cur.optDouble("windKmh", 0)))
+                        // v7.1.25: captured idx_18 is Samsung native
+                        // (SE/2级) taken before injection; tile shows
+                        // 4-5级 SW from Apple current wind. Detail
+                        // must match tile: Apple current level.
+                        bigVal = windLevel(cur.optDouble("windKmh", 0))
                                 + "级";
                     } else if (kind.equals("visibility") && tileVal >= 30) {
                         bigVal = "无限制";
@@ -929,14 +951,12 @@ final class SamsungHook {
                 // Detail uses captured tile direction/level, speed
                 // shown as level range (no fake precise km/h that
                 // contradicts 微风), chart offset-calibrated below.
-                String dir = aqiCap == null ? ""
-                        : aqiCap.optString("idx_18_text", "");
-                if (dir.isEmpty()) dir = cur.optString("windBearingCode", "");
+                String dir = cur.optString("windBearingCode", "");
+                if (dir.isEmpty() && aqiCap != null) {
+                    dir = aqiCap.optString("idx_18_text", "");
+                }
                 row(h, "风向", windDirCn(dir));
-                double lv2 = aqiCap == null ? -1
-                        : aqiCap.optDouble("idx_18_level", -1);
-                int lv = lv2 >= 0 ? (int) Math.round(lv2)
-                        : windLevel(cur.optDouble("windKmh", 0));
+                int lv = windLevel(cur.optDouble("windKmh", 0));
                 row(h, "风力等级", lv + "级");
             }
             if (kind.equals("uv")) {
@@ -997,10 +1017,7 @@ final class SamsungHook {
                 }
                 double offset = 0;
                 if (!pts.isEmpty() && kind.equals("wind")) {
-                    double lv3 = aqiCap == null ? -1
-                            : aqiCap.optDouble("idx_18_level", -1);
-                    int lv = lv3 >= 0 ? (int) Math.round(lv3)
-                            : windLevel(cur.optDouble("windKmh", 0));
+                    int lv = windLevel(cur.optDouble("windKmh", 0));
                     offset = windMid(lv) - pts.get(0)[1];
                 } else if (!Double.isNaN(tileVal) && !pts.isEmpty()
                         && !kind.equals("uv")) {
@@ -1203,11 +1220,12 @@ final class SamsungHook {
         }
         if (clicked == null && !items.isEmpty()) clicked = items.get(0);
         String kw = "";
+        String color = "";
         if (clicked != null) {
             java.util.regex.Matcher km = java.util.regex.Pattern
                     .compile("^(.+?)(黄色|蓝色|橙色|红色)预警")
                     .matcher(clicked[0]);
-            if (km.find()) kw = km.group(1).trim();
+            if (km.find()) { kw = km.group(1).trim(); color = km.group(2); }
         }
         Util.log("samsung alert detail wantId=" + wantId
                 + " clicked=" + (clicked == null ? "none" : clicked[0])
@@ -1247,6 +1265,13 @@ final class SamsungHook {
                     if (pub.isEmpty()) pub = alertPublisher(title, body);
                     String when = sec.optString("publishTime", "");
                     if (when.isEmpty()) when = alertPublishTime(body);
+                    if (pub.isEmpty() || when.isEmpty()) {
+                        String[] arc = lookupAlertArchive(ctx, kw, color);
+                        if (arc != null) {
+                            if (pub.isEmpty()) pub = arc[2];
+                            if (when.isEmpty()) when = arc[3];
+                        }
+                    }
                     // meta line shows publish date; drop the raw
                     // 发布日期 line from the body to avoid dup
                     body = body.replaceAll(
@@ -1273,14 +1298,36 @@ final class SamsungHook {
             // official short text + standard 说明/防御指南 for
             // this alert type instead of an empty placeholder
             fetchAlertFull(ctx, city);
-            h.append("<div class='card'><div class='desc'>")
-             .append(esc(clicked[0])).append("</div>")
-             .append(alertMetaHtml(
-                     clicked.length > 3 ? clicked[3] : "",
-                     clicked.length > 4 ? clicked[4] : ""))
-             .append("<div style='font-size:16px;line-height:1.7;")
-             .append("margin-top:10px;white-space:pre-wrap'>")
-             .append(esc(alertGuide(kw, clicked[0]))).append("</div></div>");
+            // v7.1.24 (user: 结冰为什么还是没有): full text expired
+            // and withdrawn from source pages, so query the alert
+            // archive (bundled index + remote index + every section
+            // ever fetched, merged locally) for publisher/time/body
+            // instead of showing 源数据未提供.
+            String[] arc = lookupAlertArchive(ctx, kw, color);
+            String arcBody = arc == null ? "" : arc[1].replaceAll(
+                    "(?m)^发布日期：[^\\n]*\\n?", "");
+            if (arc != null && !arcBody.trim().isEmpty()) {
+                h.append("<div class='card'><div class='desc'><b>")
+                 .append(esc(arc[0])).append("</b></div>")
+                 .append(alertMetaHtml(arc[2], arc[3]))
+                 .append("<div style='font-size:16px;line-height:1.7;")
+                 .append("margin-top:10px;white-space:pre-wrap'>")
+                 .append(esc(arcBody)).append("</div></div>");
+            } else {
+                String pub = clicked.length > 3 ? clicked[3] : "";
+                String when = clicked.length > 4 ? clicked[4] : "";
+                if (arc != null) {
+                    if (pub.isEmpty()) pub = arc[2];
+                    if (when.isEmpty()) when = arc[3];
+                }
+                h.append("<div class='card'><div class='desc'>")
+                 .append(esc(clicked[0])).append("</div>")
+                 .append(alertMetaHtml(pub, when))
+                 .append("<div style='font-size:16px;line-height:1.7;")
+                 .append("margin-top:10px;white-space:pre-wrap'>")
+                 .append(esc(alertGuide(kw, clicked[0])))
+                 .append("</div></div>");
+            }
         }
         h.append("<div class='src'>数据来源：国家预警信息发布中心 · 三星天气官方预警</div>")
          .append("</body></html>");
@@ -1290,6 +1337,186 @@ final class SamsungHook {
                             .replace("+", "%20");
         } catch (Throwable t) {
             return "about:blank";
+        }
+    }
+
+
+    // v7.1.24: alert archive. Three sources merged into one
+    // persistent local file (samsung_alerts_archive.json):
+    // (a) every full-text section fetchAlertFull ever sees, so an
+    //     alert keeps its publisher/time/body after the source
+    //     page withdraws it on expiry;
+    // (b) a bundled index asset (alert_archive.json) of verified
+    //     expired alerts, for backfill before first fetch;
+    // (c) the same index fetched from the open-source repo, so
+    //     new backfill entries ship without an APK update.
+    // Detail page queries by type keyword + color, latest
+    // publishTime not in the future. Data lives in the index
+    // files, never hardcoded per-alert in code.
+    private static final Object alertArchiveLock = new Object();
+    private static final String ALERT_ARCHIVE_URL =
+            "https://raw.githubusercontent.com/dada-samsung/"
+            + "samsung-weather-apple-source/main/alert-archive.json";
+
+    private static java.util.List<JSONObject> alertArchiveEntries(
+            Context ctx) {
+        java.util.Map<String, JSONObject> byKey =
+                new java.util.LinkedHashMap<>();
+        // bundled index
+        try {
+            Context mod = ctx.createPackageContext(
+                    Util.PKG_MODULE, 0);
+            try (java.io.InputStream in = mod.getAssets()
+                    .open("alert_archive.json")) {
+                JSONObject root = new JSONObject(new String(
+                        in.readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8));
+                JSONArray arr = root.optJSONArray("entries");
+                if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                    JSONObject e = arr.optJSONObject(i);
+                    if (e != null) byKey.put(e.optString("title")
+                            + "|" + e.optString("publishTime"), e);
+                }
+            }
+        } catch (Throwable ignored) {}
+        // persistent local archive (fetched sections + remote index)
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(),
+                    "samsung_alerts_archive.json");
+            JSONObject root = new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8));
+            JSONArray arr = root.optJSONArray("entries");
+            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                JSONObject e = arr.optJSONObject(i);
+                if (e == null) continue;
+                String k = e.optString("title") + "|"
+                        + e.optString("publishTime");
+                JSONObject prev = byKey.get(k);
+                // prefer the copy that carries a body
+                if (prev == null || prev.optString("body").isEmpty())
+                    byKey.put(k, e);
+            }
+        } catch (Throwable ignored) {}
+        return new java.util.ArrayList<>(byKey.values());
+    }
+
+    // returns {title, body, publisher, publishTime} or null
+    private static String[] lookupAlertArchive(Context ctx,
+            String kw, String color) {
+        if (kw == null || kw.isEmpty()) return null;
+        String[] best = null;
+        long now = System.currentTimeMillis();
+        for (JSONObject e : alertArchiveEntries(ctx)) {
+            String title = e.optString("title", "");
+            String body = e.optString("body", "");
+            if (!title.contains(kw) && !body.contains(kw)) continue;
+            if (color != null && !color.isEmpty()
+                    && !title.contains(color)) continue;
+            String pub = e.optString("publisher", "");
+            if (pub.isEmpty()) pub = alertPublisher(title, body);
+            String when = e.optString("publishTime", "");
+            if (when.isEmpty()) when = alertPublishTime(body);
+            long t = parseAlertTimeMs(when);
+            if (t > now + 24L * 3600L * 1000L) continue;
+            if (best == null
+                    || t > parseAlertTimeMs(best[3])) {
+                best = new String[]{title, body, pub, when};
+            }
+        }
+        if (best != null) Util.log("samsung alert archive hit kw="
+                + kw + " color=" + color + " pub=" + best[2]
+                + " when=" + best[3]);
+        return best;
+    }
+
+    private static long parseAlertTimeMs(String when) {
+        if (when == null || when.trim().isEmpty()) return 0L;
+        try {
+            return java.time.LocalDateTime.parse(when.trim(),
+                    java.time.format.DateTimeFormatter
+                            .ofPattern("yyyy-MM-dd HH:mm"))
+                    .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                    .toInstant().toEpochMilli();
+        } catch (Throwable t) { return 0L; }
+    }
+
+    // merge entries into the persistent archive; prune >60 days
+    // old (by publishTime when known), cap 200 newest
+    private static void mergeAlertArchive(Context ctx,
+            JSONArray incoming) {
+        if (incoming == null || incoming.length() == 0) return;
+        synchronized (alertArchiveLock) {
+            try {
+                java.util.Map<String, JSONObject> byKey =
+                        new java.util.LinkedHashMap<>();
+                for (JSONObject e : alertArchiveEntries(ctx))
+                    byKey.put(e.optString("title") + "|"
+                            + e.optString("publishTime"), e);
+                for (int i = 0; i < incoming.length(); i++) {
+                    JSONObject e = incoming.optJSONObject(i);
+                    if (e == null
+                            || e.optString("title").isEmpty())
+                        continue;
+                    String k = e.optString("title") + "|"
+                            + e.optString("publishTime");
+                    JSONObject prev = byKey.get(k);
+                    if (prev == null
+                            || prev.optString("body").isEmpty())
+                        byKey.put(k, e);
+                }
+                long cutoff = System.currentTimeMillis()
+                        - 60L * 24L * 3600L * 1000L;
+                java.util.List<JSONObject> list =
+                        new java.util.ArrayList<>();
+                for (JSONObject e : byKey.values()) {
+                    long t = parseAlertTimeMs(
+                            e.optString("publishTime", ""));
+                    if (t > 0 && t < cutoff) continue;
+                    list.add(e);
+                }
+                list.sort((a, b) -> Long.compare(
+                        parseAlertTimeMs(b.optString("publishTime", "")),
+                        parseAlertTimeMs(a.optString("publishTime", ""))));
+                JSONArray out = new JSONArray();
+                for (int i = 0; i < list.size() && i < 200; i++)
+                    out.put(list.get(i));
+                JSONObject root = new JSONObject();
+                root.put("entries", out);
+                root.put("updatedAtMs", System.currentTimeMillis());
+                java.io.File f = new java.io.File(ctx.getFilesDir(),
+                        "samsung_alerts_archive.json");
+                java.io.File tmp = new java.io.File(ctx.getFilesDir(),
+                        "samsung_alerts_archive.json.tmp");
+                try (java.io.FileOutputStream o =
+                        new java.io.FileOutputStream(tmp)) {
+                    o.write(root.toString().getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+                if (f.exists()) f.delete();
+                tmp.renameTo(f);
+                Util.log("samsung alert archive merged entries="
+                        + out.length());
+            } catch (Throwable t) {
+                Util.log("samsung alert archive merge failed: " + t);
+            }
+        }
+    }
+
+    // remote backfill index from the open-source repo
+    private static void fetchRemoteAlertArchive(Context ctx) {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL(ALERT_ARCHIVE_URL).openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            String text = new String(c.getInputStream().readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            mergeAlertArchive(ctx,
+                    new JSONObject(text).optJSONArray("entries"));
+        } catch (Throwable t) {
+            Util.log("samsung alert archive remote fetch failed: " + t);
         }
     }
 
@@ -1405,7 +1632,7 @@ final class SamsungHook {
                     ? (int) Math.round(cur.optDouble("feelsC")) : temp;
             int max = temp, min = temp;
             if (daily != null && daily.length() > 0) {
-                JSONObject d0 = daily.optJSONObject(0);
+                JSONObject d0 = todayDaily(daily);
                 if (d0 != null) {
                     if (d0.has("maxC")) max = (int) Math.round(d0.optDouble("maxC"));
                     if (d0.has("minC")) min = (int) Math.round(d0.optDouble("minC"));
@@ -1770,7 +1997,7 @@ final class SamsungHook {
                 Util.set(condition, "feelsLikeTemp", (float) cur.optDouble("feelsC"));
             }
             if (daily != null && daily.length() > 0) {
-                JSONObject d0 = daily.optJSONObject(0);
+                JSONObject d0 = todayDaily(daily);
                 if (d0 != null) {
                     if (d0.has("maxC")) Util.set(condition, "maxTemp", (float) d0.optDouble("maxC"));
                     if (d0.has("minC")) Util.set(condition, "minTemp", (float) d0.optDouble("minC"));
@@ -1823,7 +2050,26 @@ final class SamsungHook {
                         + " min=" + y.optDouble("minC"));
             }
         } catch (Throwable t) { Util.log("samsung yesterday fix failed: " + t); }
-        // v7.1.16 current-city wind direction per OM + narrative
+            // v7.1.25: night UV tile showed 1/最弱 while Apple uv=0
+            // and UV detail showed 0. Zero the tile index at night.
+            try {
+                if (condition != null && cur.optDouble("uv", 0) <= 0) {
+                    List<Object> idxs = Util.asList(
+                            Util.get(condition, "indexList"));
+                    if (idxs != null) for (Object ix : idxs) {
+                        if (ix == null) continue;
+                        Object tp = Util.get(ix, "type");
+                        int t = tp instanceof Number
+                                ? ((Number) tp).intValue() : -1;
+                        if (t == 1) {
+                            Util.set(ix, "value", 0f);
+                            Util.set(ix, "level", 0);
+                            Util.set(ix, "levelText", "最弱");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            // v7.1.16 current-city wind direction per OM + narrative
         // temp-diff from Apple daily (cloned narrative may stale)
         try {
             JSONObject om2 = readOm(ctx, snapLat, snapLon);
@@ -1935,6 +2181,32 @@ final class SamsungHook {
                 }
             } catch (Throwable t) {
                 Util.log("samsung hourly trim failed: " + t);
+            }
+            // v7.1.25: daily list carried yesterday as its own
+            // weekday row (昨天 summary + 周四 + 今天...) because
+            // provider daily starts yesterday in +06. Drop obs
+            // before system today so list starts at 今天.
+            try {
+                List<Object> dObs = Util.asList(
+                        Util.get(weather, "dailyObservations"));
+                java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+                String today = java.time.LocalDate.now(zone).toString();
+                if (dObs != null) {
+                    int before = dObs.size();
+                    dObs.removeIf(o -> {
+                        if (o == null) return false;
+                        long ep = obsEpochMs(o);
+                        if (ep <= 0) return false;
+                        String date = java.time.Instant.ofEpochMilli(ep)
+                                .atZone(zone).toLocalDate().toString();
+                        return date.compareTo(today) < 0;
+                    });
+                    if (dObs.size() != before) Util.log(
+                            "samsung daily trimmed past " + before
+                            + "->" + dObs.size());
+                }
+            } catch (Throwable t) {
+                Util.log("samsung daily trim failed: " + t);
             }
             // v7.1.17 AQI tile progress overflow: level was 131 and
             // v7.1.16 normalized cur.indexList (wrong list, bar stayed
@@ -2372,6 +2644,10 @@ final class SamsungHook {
                         sections.put(curSec);
                 }
               }
+                // v7.1.24: archive everything seen + remote
+                // backfill index, even if current pages are empty
+                mergeAlertArchive(ctx, sections);
+                fetchRemoteAlertArchive(ctx);
                 if (sections.length() == 0) {
                     Util.log("samsung alert full parse empty");
                     return;
@@ -2937,13 +3213,18 @@ final class SamsungHook {
     }
 
     private static String stampFor(long fetchedAt) {
+        // v7.1.25 (user): footer must match system clock; 01:37
+        // is 凌晨 not 上午. System zone, not hardcoded Shanghai.
         java.time.ZonedDateTime z = java.time.Instant
                 .ofEpochMilli(fetchedAt)
-                .atZone(java.time.ZoneId.of("Asia/Shanghai"));
+                .atZone(java.time.ZoneId.systemDefault());
         int h12 = z.getHour() % 12;
         if (h12 == 0) h12 = 12;
+        int hh = z.getHour();
+        String period = hh < 6 ? "凌晨" : hh < 12 ? "上午"
+                : hh < 18 ? "下午" : "晚上";
         return z.getMonthValue() + "/" + z.getDayOfMonth()
-                + " " + (z.getHour() < 12 ? "上午" : "下午")
+                + " " + period
                 + h12 + ":" + String.format("%02d", z.getMinute());
     }
 
