@@ -768,7 +768,11 @@ final class SamsungHook {
                  .append("<div>").append(aqi <= 50 ? "优" : aqi <= 100 ? "良"
                         : aqi <= 150 ? "轻度污染" : "污染").append("</div>")
                  .append("<div class='bar'><div class='fill' style='width:")
-                 .append(Math.min(100, aqi * 100 / 300)).append("%'></div></div>");
+                 .append(Math.min(100, aqi * 100 / 300))
+                 .append("%;background:")
+                 .append(aqi <= 50 ? "#2ecc40" : aqi <= 100 ? "#f5c518"
+                        : aqi <= 150 ? "#ff851b" : "#ff4136")
+                 .append("'></div></div>");
             } else h.append("<div class='big'>--</div>");
             if (pm25 >= 0) row(h, "PM2.5", pm25 + " 微克/立方米");
             if (pm10 >= 0) row(h, "PM10", pm10 + " 微克/立方米");
@@ -1039,6 +1043,17 @@ final class SamsungHook {
                             : (int) Math.round((v - min) * 80 / (max - min)) + 20;
                     if (kind.equals("humidity") || kind.equals("uv")) {
                         w = (int) Math.round(v);
+                    }
+                    // v7.1.26: fixed scales, min-max made 1026 vs
+                    // 1029 hPa / 30 vs 31 km look wildly different
+                    if (kind.equals("pressure")) {
+                        w = (int) Math.round((v - 980) * 100 / 70);
+                    }
+                    if (kind.equals("visibility")) {
+                        w = (int) Math.round(v * 100 / 40);
+                    }
+                    if (kind.equals("dew")) {
+                        w = (int) Math.round((v + 40) * 100 / 70);
                     }
                     String valText = Math.round(v) + unit;
                     if (kind.equals("wind")) {
@@ -1639,8 +1654,8 @@ final class SamsungHook {
                 }
             }
             String city = lastCurrentCity == null ? "" : lastCurrentCity.replace("'", "");
-            double snapLat = snap == null ? 0 : snap.optDouble("lat", 0);
-            double snapLon = snap == null ? 0 : snap.optDouble("lon", 0);
+            double snapLat = snap == null ? Double.NaN : snap.optDouble("lat", Double.NaN);
+            double snapLon = snap == null ? Double.NaN : snap.optDouble("lon", Double.NaN);
             // v1.8: H5 uses ℃ (U+2103) single glyph, not °C; v1.7 regex
             // never matched (log 2026-12-24: js injected x4, DOM unchanged).
             // Rewrite: main temp = largest-font pure-number/℃ element,
@@ -2760,6 +2775,10 @@ final class SamsungHook {
                 if (pp != null && !pp.isNull(i)) o.put("precipProb", pp.optDouble(i));
                 JSONArray uv = d.optJSONArray("uv_index_max");
                 if (uv != null && !uv.isNull(i)) o.put("uv", uv.optDouble(i));
+                JSONArray sr = d.optJSONArray("sunrise");
+                if (sr != null && !sr.isNull(i)) o.put("sunrise", sr.optString(i));
+                JSONArray ss = d.optJSONArray("sunset");
+                if (ss != null && !ss.isNull(i)) o.put("sunset", ss.optString(i));
                 return o;
             }
         } catch (Throwable ignored) {}
@@ -2940,6 +2959,58 @@ final class SamsungHook {
                             + "°，昼夜温差" + (hi - lo)
                             + "℃，未来18小时降水概率最高" + remainPrecip + "%。");
                     setWindIndex(cond, nearest);
+                    // v7.1.26: saved-city tiles were cloned from
+                    // current city (Ezhou showed dew -28/43%/1026).
+                    // Inject OM tile indexes for this city.
+                    if (cond != null && nearest != null) {
+                        List<Object> idxs = Util.asList(
+                                Util.get(cond, "indexList"));
+                        if (idxs != null) for (Object ix : idxs) {
+                            if (ix == null) continue;
+                            Object tp = Util.get(ix, "type");
+                            int t = tp instanceof Number
+                                    ? ((Number) tp).intValue() : -1;
+                            String k = t == 27 ? "humidity"
+                                    : t == 59 ? "dewC"
+                                    : t == 58 ? "pressureHpa"
+                                    : t == 24 ? "visibilityKm"
+                                    : t == 1 ? "uv" : null;
+                            if ((t == 13 || t == 14) && d0 != null) {
+                                String iso = d0.optString(
+                                        t == 13 ? "sunrise" : "sunset", "");
+                                if (iso.length() >= 16) {
+                                    int hh = Integer.parseInt(
+                                            iso.substring(11, 13));
+                                    String mm = iso.substring(14, 16);
+                                    String period = hh < 6 ? "凌晨"
+                                            : hh < 12 ? "上午"
+                                            : hh < 18 ? "下午" : "晚上";
+                                    int h12 = hh % 12 == 0 ? 12 : hh % 12;
+                                    String sunTxt = period + h12 + ":" + mm;
+                                    Util.set(ix, "text", sunTxt);
+                                    Util.set(ix, "levelText", sunTxt);
+                                    long ep = java.time.LocalDateTime
+                                            .parse(iso)
+                                            .atZone(java.time.ZoneId.of(
+                                                    "Asia/Shanghai"))
+                                            .toInstant().toEpochMilli();
+                                    Util.set(ix, "value", (float) ep);
+                                }
+                            }
+                            if (k != null && nearest.has(k)) {
+                                double vv = nearest.optDouble(k);
+                                Util.set(ix, "value", (float) vv);
+                                if (t == 1) {
+                                    Util.set(ix, "level",
+                                            (int) Math.round(vv));
+                                    Util.set(ix, "levelText",
+                                            vv <= 2 ? "最弱"
+                                            : vv <= 5 ? "弱"
+                                            : vv <= 7 ? "中等" : "强");
+                                }
+                            }
+                        }
+                    }
                 }
                 // daily today precip = remaining hourly max
                 List<Object> dObs0 = Util.asList(Util.get(weather, "dailyObservations"));
@@ -3197,6 +3268,23 @@ final class SamsungHook {
                             return;
                         }
                         String text = param.args[0].toString();
+                        // v7.1.26: native labels 01-05 as 上午;
+                        // system period is 凌晨 (footer already).
+                        if (text.matches(".*上午[1-5]时.*")
+                                || text.matches(".*上午[1-5]:\\d\\d.*")) {
+                            String fixed = text
+                                    .replaceAll("上午([1-5]时)", "凌晨$1")
+                                    .replaceAll("上午([1-5]:)", "凌晨$1");
+                            if (!fixed.equals(text)) {
+                                footerUpdating = true;
+                                try {
+                                    ((android.widget.TextView)
+                                            param.thisObject)
+                                            .setText(fixed);
+                                } finally { footerUpdating = false; }
+                            }
+                            return;
+                        }
                         if (!text.contains("已更新")) return;
                         synchronized (FOOTER_VIEWS) {
                             FOOTER_VIEWS.add(
