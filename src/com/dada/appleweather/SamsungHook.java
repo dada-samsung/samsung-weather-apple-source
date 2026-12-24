@@ -91,9 +91,101 @@ final class SamsungHook {
         installLocationsHook(cl);
         installManualRefreshHook(cl);
         installFooterViewHook();
+        installFloatingToolbarHook(cl);
         // v7.0 (user 2026-12-24): all custom UI removed, Samsung native UI restored.
         // No redirect hook: system weather opens Samsung UI; only Apple-source
         // data injection (Weather/detail/H5) remains.
+    }
+
+    // v7.1.28 (user 2026-12-25): location label follows scroll as a
+    // floating pill (DetailFloatingToolbarLayout, STYLE_FLOATING=1)
+    // overlaying daily rows. Hide the location chip (lyt_toolbar:
+    // pin icon + city name) whenever the toolbar switches to floating
+    // style; restore it in fixed style at the top. Menu/bottom bar
+    // untouched. updateToolbarStyle is the final style applier (the
+    // toFloating/toFixed calls post it async), so hook that.
+    private static void installFloatingToolbarHook(ClassLoader cl) {
+        try {
+            Class<?> cls = Class.forName(
+                    "com.sec.android.daemonapp.feature.detail.view"
+                            + ".DetailFloatingToolbarLayout", false, cl);
+            java.lang.reflect.Method m = cls.getDeclaredMethod(
+                    "updateToolbarStyle", int.class, boolean.class);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        int style = ((Number) p.args[0]).intValue();
+                        android.view.View root =
+                                (android.view.View) p.thisObject;
+                        android.view.View chip = findChip(root);
+                        if (chip == null) return;
+                        if (style == 1) {
+                            chip.setVisibility(android.view.View.GONE);
+                            // drop the now-empty pill background
+                            try {
+                                java.lang.reflect.Method bg =
+                                        findMethod(root.getClass(),
+                                                "showFloatingItemBackground",
+                                                boolean.class, boolean.class);
+                                if (bg != null) {
+                                    bg.setAccessible(true);
+                                    bg.invoke(root, false, false);
+                                }
+                            } catch (Throwable ignored) {}
+                            Util.log("samsung floating location chip hidden");
+                        } else {
+                            chip.setVisibility(android.view.View.VISIBLE);
+                        }
+                    } catch (Throwable t) {
+                        Util.log("samsung floating chip failed: " + t);
+                    }
+                }
+            });
+            Util.log("SamsungHook floating toolbar installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook floating toolbar install failed: " + t);
+        }
+    }
+
+    private static java.lang.reflect.Method findMethod(Class<?> c,
+            String name, Class<?>... types) {
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            try { return k.getDeclaredMethod(name, types); }
+            catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static android.view.View findChip(android.view.View root) {
+        try {
+            int id = root.getResources().getIdentifier(
+                    "lyt_toolbar", "id",
+                    root.getContext().getPackageName());
+            if (id != 0) {
+                android.view.View v = root.findViewById(id);
+                if (v != null) return v;
+            }
+        } catch (Throwable ignored) {}
+        return findChipByName(root);
+    }
+
+    private static android.view.View findChipByName(android.view.View v) {
+        try {
+            if (v.getId() != android.view.View.NO_ID
+                    && "lyt_toolbar".equals(v.getResources()
+                            .getResourceEntryName(v.getId()))) {
+                return v;
+            }
+        } catch (Throwable ignored) {}
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                android.view.View r = findChipByName(g.getChildAt(i));
+                if (r != null) return r;
+            }
+        }
+        return null;
     }
 
     // v1.7 detail page (bug 2026-12-24: main -14 Apple, detail -17 native).
