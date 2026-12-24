@@ -1,0 +1,2101 @@
+package com.dada.appleweather;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.WeakHashMap;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * Samsung daemonapp side: hook Weather constructors, after construction rewrite
+ * condition fields from Apple snapshot. Alerts/AQI stay Samsung native
+ * (v1.5: QWeather removed, pure Apple source for temp/hourly/daily).
+ * Stale snapshot or any exception: leave original object untouched (fallback).
+ * v1 logs original iconNum/weatherText/temp samples to verify mappings on device.
+ */
+final class SamsungHook {
+    private static final java.util.Set<Object> DONE =
+            Collections.newSetFromMap(new WeakHashMap<Object, Boolean>());
+    private static volatile long lastSampleLogMs = 0;
+    private static volatile ClassLoader loader;
+    private static volatile String pushedPayload;
+    private static volatile boolean receiverRegistered;
+    private static volatile JSONObject bridgedCache;
+    private static volatile android.os.FileObserver bridgeObserver;
+    private static volatile boolean legacyCleaned;
+    private static volatile String lastCurrentCity;
+    private static volatile String lastAlertsHash = "";
+    private static volatile int footerDescResId = 0;
+
+    private SamsungHook() {}
+
+    static void install(ClassLoader cl) {
+        loader = cl;
+        try {
+            Class<?> cls = Class.forName(
+                    "com.samsung.android.weather.domain.entity.weather.Weather", false, cl);
+            XposedBridge.hookAllConstructors(cls, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try { inject(param.thisObject); }
+                    catch (Throwable t) { Util.log("samsung inject failed, fallback: " + t); }
+                }
+            });
+            Util.log("SamsungHook installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook install failed: " + t);
+        }
+        installRegionHook(cl);
+        installDetailHook(cl);
+        installWebHook();
+        installLabelHook();
+        installLocationsHook(cl);
+        // v7.0 (user 2026-12-24): all custom UI removed, Samsung native UI restored.
+        // No redirect hook: system weather opens Samsung UI; only Apple-source
+        // data injection (Weather/detail/H5) remains.
+    }
+
+    // v1.7 detail page (bug 2026-12-24: main -14 Apple, detail -17 native).
+    // Detail top info is built into DetailTopInfoState (classes3.dex,
+    // fields currentTemp/currentTempInt/feelsLikeTemp/maxTemp/minTemp,
+    // locationInfoState subclass LocationOn = current-location entry),
+    // a path that does not reuse the injected Weather object. Rewrite
+    // its temp strings format-preserving, current-location only.
+    private static void installDetailHook(ClassLoader cl) {
+        try {
+            Class<?> cls = Class.forName(
+                    "com.samsung.android.weather.ui.detail.state.DetailTopInfoState",
+                    false, cl);
+            XposedBridge.hookAllConstructors(cls, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try { injectDetail(param.thisObject); }
+                    catch (Throwable t) { Util.log("samsung detail inject failed: " + t); }
+                }
+            });
+            Util.log("SamsungHook detail installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook detail install failed: " + t);
+        }
+    }
+
+    // v7.1 (user 2026-12-24): learn OneUI X Weather.kt setProvider():
+    // hook WeatherRegion country-code methods and rewrite arg0.
+    // OneUI X rewrites to "CN" (China Weather); we rewrite to "HK" so
+    // getActiveCp returns TWC (global) instead of BW (BestWeather/
+    // zuimeitianqi H5 with news feed). Detail page should become the
+    // global native/TWC page with no 大家都在看 feed. Apple-source
+    // injection hooks Weather entity constructors, provider-agnostic.
+    // Rollback: remove this hook (v7.0.2 backup kept).
+    private static void installRegionHook(ClassLoader cl) {
+        try {
+            Class<?> cls = Class.forName(
+                    "com.samsung.android.weather.domain.WeatherRegion", false, cl);
+            XC_MethodHook rewrite = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length > 0 && param.args[0] instanceof String) {
+                        param.args[0] = "HK";
+                    }
+                }
+            };
+            String[][] sigs = {
+                {"getActiveCp", "java.lang.String", "int"},
+                {"isChina", "java.lang.String"},
+                {"isGlobal", "java.lang.String", "int"},
+                {"isJapan", "java.lang.String"},
+                {"isKorea", "java.lang.String"},
+            };
+            int n = 0;
+            for (String[] s : sigs) {
+                try {
+                    Class<?>[] types = new Class<?>[s.length - 1];
+                    for (int i = 1; i < s.length; i++) {
+                        types[i - 1] = "int".equals(s[i]) ? int.class
+                                : Class.forName(s[i], false, cl);
+                    }
+                    XposedBridge.hookMethod(
+                            cls.getDeclaredMethod(s[0], types), rewrite);
+                    n++;
+                } catch (Throwable t) {
+                    Util.log("samsung region hook " + s[0] + " failed: " + t);
+                }
+            }
+            // v7.1.14: GetForecastSourceImpl.invoke uses no-arg
+            // isChina()/isKorea()/isJapan() — unhooked, footer stayed
+            // BW 最美天气. Force global.
+            for (String m : new String[]{"isChina", "isKorea", "isJapan"}) {
+                try {
+                    XposedBridge.hookMethod(cls.getDeclaredMethod(m),
+                            new XC_MethodHook() {
+                                @Override protected void afterHookedMethod(
+                                        MethodHookParam p) { p.setResult(false); }
+                            });
+                } catch (Throwable ignored) {}
+            }
+            try {
+                XposedBridge.hookMethod(cls.getDeclaredMethod("isGlobal"),
+                        new XC_MethodHook() {
+                            @Override protected void afterHookedMethod(
+                                    MethodHookParam p) { p.setResult(true); }
+                        });
+            } catch (Throwable ignored) {}
+            // ForecastSource icon Image/Remote (BW logo w/ baked text)
+            // -> Text(description) so footer renders 三星天气 text.
+            try {
+                Class<?> fs = Class.forName(
+                        "com.samsung.android.weather.domain.entity.forecast.ForecastSource",
+                        false, cl);
+                final Class<?> textCls = Class.forName(
+                        "com.samsung.android.weather.domain.entity.forecast.ForecastSource$Icon$Text",
+                        false, cl);
+                XposedBridge.hookAllConstructors(fs, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            Object d = Util.get(p.thisObject, "description");
+                            int res = d instanceof Number
+                                    ? ((Number) d).intValue() : 0x7f130050;
+                            footerDescResId = res;
+                            Object icon = textCls.getConstructor(int.class)
+                                    .newInstance(res);
+                            Util.set(p.thisObject, "icon", icon);
+                        } catch (Throwable t) {
+                            Util.log("samsung footer icon text failed: " + t);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                Util.log("samsung forecastsource hook failed: " + t);
+            }
+            Util.log("SamsungHook region HK installed methods=" + n);
+        } catch (Throwable t) {
+            Util.log("SamsungHook region install failed: " + t);
+        }
+        // v7.1.1: ForecastProviderManagerImpl.getDeviceCpType() lets
+        // remote-config cpType (server-pushed BW for CN) override
+        // getActiveCp, so HK rewrite alone still fetched BW/zuimei
+        // (verified 18:29 web detail url zuimeitianqi). Force the
+        // active provider info to TWC at both entry points.
+        try {
+            Class<?> mgr = Class.forName(
+                    "com.samsung.android.weather.forecast.ForecastProviderManagerImpl",
+                    false, cl);
+            XC_MethodHook forceTwc = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object twc = param.thisObject.getClass()
+                                .getMethod("getInfo", String.class)
+                                .invoke(param.thisObject, "TWC");
+                        if (twc != null) {
+                            param.setResult(twc);
+                            Util.log("samsung provider forced TWC via "
+                                    + param.method.getName());
+                        }
+                    } catch (Throwable t) {
+                        Util.log("samsung force TWC failed: " + t);
+                    }
+                }
+            };
+            XposedBridge.hookMethod(mgr.getDeclaredMethod("getDeviceCpType"), forceTwc);
+            XposedBridge.hookMethod(mgr.getDeclaredMethod("getActive"), forceTwc);
+            Util.log("SamsungHook provider TWC installed");
+            // v7.1.5 (user): footer still showed 最美天气 — that label
+            // is BwProviderInfo.displayName, not Weather.providerName.
+            // Force every CP display name to 三星天气, logo cleared.
+            XC_MethodHook label = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    param.setResult("三星天气");
+                }
+            };
+            XC_MethodHook noLogo = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    param.setResult("");
+                }
+            };
+            for (String cn : new String[]{
+                    "com.samsung.android.weather.forecast.profile.BwProviderInfo",
+                    "com.samsung.android.weather.forecast.profile.HuaProviderInfo",
+                    "com.samsung.android.weather.forecast.profile.TwcProviderInfo"}) {
+                try {
+                    Class<?> pc = Class.forName(cn, false, cl);
+                    try {
+                        XposedBridge.hookMethod(
+                                pc.getDeclaredMethod("getDisplayName"), label);
+                    } catch (Throwable ignored) {}
+                    try {
+                        XposedBridge.hookMethod(
+                                pc.getDeclaredMethod("getLogoUrl"), noLogo);
+                    } catch (Throwable ignored) {}
+                    // footer label/logo chosen by isBestWeather()
+                    try {
+                        XposedBridge.hookMethod(
+                                pc.getDeclaredMethod("isBestWeather"),
+                                new XC_MethodHook() {
+                                    @Override protected void afterHookedMethod(
+                                            MethodHookParam param) {
+                                        param.setResult(false);
+                                    }
+                                });
+                    } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    Util.log("samsung cp label hook " + cn + " failed: " + t);
+                }
+            }
+            // footer label comes from cached RemoteConfig display names
+            try {
+                Class<?> rc = Class.forName(
+                        "com.samsung.android.weather.domain.entity.profile.RemoteConfig", false,
+                        cl);
+                XC_MethodHook samsung = new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(
+                            MethodHookParam param) {
+                        param.setResult("三星天气");
+                    }
+                };
+                for (String m : new String[]{"getDisplayLocalFullName",
+                        "getDisplayLocalShortName",
+                        "getDisplayEnglishFullName",
+                        "getDisplayEnglishShortName"}) {
+                    try {
+                        XposedBridge.hookMethod(rc.getDeclaredMethod(m), samsung);
+                    } catch (Throwable ignored) {}
+                }
+                for (String m : new String[]{"getLogoColorsUrl",
+                        "getLogoMonoUrl", "getLogoWithTextColorsUrl",
+                        "getLogoWithTextMonoUrl"}) {
+                    try {
+                        XposedBridge.hookMethod(rc.getDeclaredMethod(m), noLogo);
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable t) {
+                Util.log("SamsungHook remoteconfig label failed " + t);
+            }
+            Util.log("SamsungHook cp label 三星天气 installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook provider TWC install failed: " + t);
+        }
+    }
+
+    // v7.1.7 (user): footer label still 最美天气 despite CP
+    // displayName hook (label comes from cached state/resource).
+    // Replace at TextView level in daemonapp only.
+    private static void installLabelHook() {
+        try {
+            XC_MethodHook hook = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length > 0
+                                && param.args[0] instanceof CharSequence) {
+                            String s = param.args[0].toString();
+                            if (s.contains("最美天气")) {
+                                param.args[0] = s.replace("最美天气", "三星天气");
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedBridge.hookAllMethods(android.widget.TextView.class,
+                    "setText", hook);
+            // Compose footer reads label from string resources
+            XC_MethodHook resHook = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length > 0
+                                && param.args[0] instanceof Number
+                                && (((Number) param.args[0]).intValue()
+                                        == footerDescResId
+                                    || ((Number) param.args[0]).intValue()
+                                        == 0x7f130050
+                                    || ((Number) param.args[0]).intValue()
+                                        == 0x7f130360)) {
+                            param.setResult("三星天气");
+                            return;
+                        }
+                        Object r = param.getResult();
+                        if (r instanceof String
+                                && ((String) r).contains("最美天气")) {
+                            param.setResult(((String) r)
+                                    .replace("最美天气", "三星天气"));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedBridge.hookAllMethods(android.content.res.Resources.class,
+                    "getString", resHook);
+            XposedBridge.hookAllMethods(android.content.res.Resources.class,
+                    "getText", resHook);
+            Util.log("SamsungHook label text installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook label text failed: " + t);
+        }
+    }
+
+    // v7.1.10 (user): footer 已更新 stuck at old BW time and label
+    // 最美天气. Footer state is LocationsEntity: locations[].updatedTime
+    // (Instant, from DB) + forecastSource.description (string res id).
+    // Mutate both: current location updatedTime = Apple snapshot
+    // fetchedAt (advances every refresh), description = app label res.
+    private static void installLocationsHook(ClassLoader cl) {
+        try {
+            Class<?> le = Class.forName(
+                    "com.samsung.android.weather.domain.entity.locations.LocationsEntity",
+                    false, cl);
+            XposedBridge.hookAllConstructors(le, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        JSONObject snap = freshSnapshot();
+                        long fetchedAt = snap == null ? 0
+                                : snap.optLong("updatedAtMs", 0);
+                        Object locs = Util.get(param.thisObject, "locations");
+                        if (fetchedAt > 0 && locs instanceof List) {
+                            for (Object loc : (List<?>) locs) {
+                                Object cur = Util.get(loc, "isCurrentLocation");
+                                if (Boolean.TRUE.equals(cur)) {
+                                    Util.set(loc, "updatedTime",
+                                            java.time.Instant.ofEpochMilli(fetchedAt));
+                                    Util.log("samsung footer updatedTime synced fetchedAt="
+                                            + fetchedAt);
+                                }
+                            }
+                        }
+                        Object fs = Util.get(param.thisObject, "forecastSource");
+                        if (fs != null) {
+                            Object d = Util.get(fs, "description");
+                            if (d instanceof Number) {
+                                footerDescResId = ((Number) d).intValue();
+                            }
+                            Object icon = Util.get(fs, "icon");
+                            if (icon != null) {
+                                Util.set(icon, "url", "");
+                                Util.log("samsung footer icon cleared desc="
+                                        + footerDescResId + " icon="
+                                        + icon.getClass().getSimpleName());
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Util.log("samsung locations footer failed: " + t);
+                    }
+                }
+            });
+            Util.log("SamsungHook locations footer installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook locations footer install failed: " + t);
+        }
+    }
+
+    private static String fmtLike(String orig, double v) {
+        int r = (int) Math.round(v);
+        if (orig == null || orig.isEmpty()) return String.valueOf(r);
+        return orig.replaceFirst("-?\\d+(\\.\\d+)?", String.valueOf(r));
+    }
+
+    private static JSONObject freshSnapshot() {
+        Context ctx = Util.currentContext();
+        if (ctx == null) return null;
+        JSONObject snap = readSnapshot(ctx);
+        if (snap == null) return null;
+        long age = System.currentTimeMillis() - snap.optLong("updatedAtMs", 0);
+        if (age < 0 || age > Util.SNAPSHOT_TTL_MS) return null;
+        JSONObject cur = snap.optJSONObject("current");
+        return (cur != null && cur.has("tempC")) ? snap : null;
+    }
+
+    private static void injectDetail(Object state) {
+        Object loc = Util.get(state, "locationInfoState");
+        String locCls = loc == null ? "" : loc.getClass().getName();
+        String city = loc == null ? null : Util.asString(Util.get(loc, "cityName"));
+        boolean isCurrent = locCls.endsWith("$LocationOn")
+                || (city != null && city.equals(lastCurrentCity));
+        if (!isCurrent) {
+            Util.log("samsung detail skip non-current city=" + city + " locCls=" + locCls);
+            return;
+        }
+        JSONObject snap = freshSnapshot();
+        if (snap == null) { Util.log("samsung detail: no fresh snapshot, fallback"); return; }
+        JSONObject cur = snap.optJSONObject("current");
+        JSONArray daily = snap.optJSONArray("daily");
+        double tempC = cur.optDouble("tempC");
+        Util.set(state, "currentTemp",
+                fmtLike(Util.asString(Util.get(state, "currentTemp")), tempC));
+        Util.set(state, "currentTempInt", (int) Math.round(tempC));
+        if (cur.has("feelsC")) {
+            Util.set(state, "feelsLikeTemp",
+                    fmtLike(Util.asString(Util.get(state, "feelsLikeTemp")),
+                            cur.optDouble("feelsC")));
+        }
+        // v2.0 (user): Apple daily high/low here too, align with iPhone
+        // (supersedes v1.9 keep-native-range).
+        if (daily != null && daily.length() > 0) {
+            JSONObject d0 = daily.optJSONObject(0);
+            if (d0 != null) {
+                if (d0.has("maxC")) {
+                    Util.set(state, "maxTemp",
+                            fmtLike(Util.asString(Util.get(state, "maxTemp")),
+                                    d0.optDouble("maxC")));
+                }
+                if (d0.has("minC")) {
+                    Util.set(state, "minTemp",
+                            fmtLike(Util.asString(Util.get(state, "minTemp")),
+                                    d0.optDouble("minC")));
+                }
+            }
+        }
+        Util.log("samsung detail injected apple tempC=" + tempC + " city=" + city);
+    }
+
+    // v1.7 provider H5 detail (CN provider zuimeitianqi page with
+    // 实况/逐小时 tabs, server-side native temps, e.g. -17C). Hook
+    // WebView.loadUrl in daemonapp; for weather H5 urls inject JS that
+    // rewrites main temp / high-low range / feels-like in the DOM.
+    // Guard: only when page text contains the current-location city
+    // name learned from Weather injection, so saved-city pages stay native.
+    private static void installWebHook() {
+        try {
+            XC_MethodHook hook = new XC_MethodHook() {
+                // v7.1.2: system-level kill zuimeitianqi — any H5 load
+                // to zuimei domains is rewritten to about:blank so the
+                // news-feed detail can never render, even from cache.
+                // v7.1.4 (user: 预警打不开了): alert taps load the
+                // zuimei warn.html linkURL, so blanket block broke
+                // alert detail. Allowing warn.html is wrong too:
+                // verified 2026-12-24 both captured alert links
+                // (大雾黄/道路结冰黄, cityId Z_0101320601_S502)
+                // server-render Beijing 大风蓝色预警 (fallback city).
+                // So warn.html is replaced with a local native-style
+                // page built from captured Samsung official alerts
+                // (samsung_alerts.json): full available text, no
+                // news feed, no wrong-city content. Other zuimei
+                // loads stay blocked.
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        String url = param.args.length > 0
+                                ? Util.asString(param.args[0]) : null;
+                        if (url != null && url.toLowerCase(java.util.Locale.US)
+                                .contains("zuimeitianqi")) {
+                            if (url.contains("warn.html")) {
+                                android.webkit.WebView wv =
+                                        (android.webkit.WebView) param.thisObject;
+                                param.args[0] = alertDetailDataUrl(
+                                        wv.getContext(), url);
+                                Util.log("samsung alert detail native page");
+                            } else {
+                                // v7.1.12 (user: 15日/子模块空白):
+                                // submodule taps load zuimei pages
+                                // (daily/aqi/index...) which we block.
+                                // Render local native-style detail from
+                                // Apple snapshot instead of blank.
+                                android.webkit.WebView wv2 =
+                                        (android.webkit.WebView) param.thisObject;
+                                param.args[0] = detailDataUrl(
+                                        wv2.getContext(), url);
+                                Util.log("samsung detail native page url=" + url);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Util.log("samsung zuimei block failed: " + t);
+                    }
+                }
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        String url = param.args.length > 0
+                                ? Util.asString(param.args[0]) : null;
+                        if (url == null) return;
+                        String u = url.toLowerCase(java.util.Locale.US);
+                        if (!u.contains("zuimeitianqi") && !u.contains("weather")) return;
+                        final android.webkit.WebView wv =
+                                (android.webkit.WebView) param.thisObject;
+                        Util.log("samsung web detail url=" + url);
+                        // v3.1 (2026-12-24 08:36 screenshot): H5 for
+                        // current location (il=1, cityId=Z_..._S502)
+                        // intermittently renders 北京市 -1° (provider
+                        // fallback; no Beijing in saved cities, only
+                        // cityId:current + 59268 Ezhou). JS city guard
+                        // then returns nocity and temp stays Beijing.
+                        // il=1 IS the current-location page by URL, so
+                        // trust URL over page city name; saved cities
+                        // carry il=0 and stay native.
+                        final boolean urlCurrent = url.contains("il=1");
+                        for (long delay : new long[]{800, 2000, 4000, 8000, 15000,
+                                30000, 60000, 90000, 120000}) {
+                            wv.postDelayed(() -> injectWebTemps(wv, urlCurrent), delay);
+                        }
+                    } catch (Throwable t) { Util.log("samsung web hook failed: " + t); }
+                }
+            };
+            XposedBridge.hookAllMethods(android.webkit.WebView.class, "loadUrl", hook);
+            Util.log("SamsungHook web installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook web install failed: " + t);
+        }
+    }
+
+    // v7.1.14: per-section detail pages, each own data + chart.
+    private static String detailDataUrl(Context ctx, String url) {
+        String kind = "today";
+        String[] kinds = {"daily","aqi","uv","humidity","wind","pressure",
+                "visibility","dew","sun","moon","precip","hourly"};
+        for (String k : kinds) if (url.contains(k)) { kind = k; break; }
+        String title;
+        switch (kind) {
+            case "daily": title = "15日天气预报"; break;
+            case "aqi": title = "空气质量"; break;
+            case "uv": title = "紫外线指数"; break;
+            case "humidity": title = "湿度"; break;
+            case "wind": title = "风"; break;
+            case "pressure": title = "气压"; break;
+            case "visibility": title = "能见度"; break;
+            case "dew": title = "露点"; break;
+            case "sun": title = "日出日落"; break;
+            case "moon": title = "月相"; break;
+            case "precip": title = "降水概率"; break;
+            case "hourly": title = "逐小时预报"; break;
+            default: title = "今日天气";
+        }
+        String city = lastCurrentCity == null ? "" : lastCurrentCity;
+        JSONObject snap = freshSnapshot();
+        JSONObject cur = snap == null ? null : snap.optJSONObject("current");
+        JSONArray hourly = snap == null ? null : snap.optJSONArray("hourly");
+        JSONArray daily = snap == null ? null : snap.optJSONArray("daily");
+        // Samsung native AQI captured from indexes
+        JSONObject aqiCap = null;
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "samsung_aqi.json");
+            aqiCap = new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+        StringBuilder h = new StringBuilder();
+        h.append("<!doctype html><html><head><meta charset='utf-8'>")
+         .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+         .append("<style>body{margin:0;padding:28px 22px;background:#101418;")
+         .append("color:#f2f5f7;font-family:sans-serif}")
+         .append("h1{font-size:26px;margin:0 0 6px}")
+         .append(".sub{color:#9fb0bc;font-size:14px;margin-bottom:20px}")
+         .append(".big{font-size:56px;font-weight:700;margin:8px 0}")
+         .append(".card{background:#1c242c;border-radius:18px;padding:18px 20px;")
+         .append("margin-bottom:12px}.row{display:flex;justify-content:space-between;")
+         .append("padding:7px 0;font-size:17px}.k{color:#9fb0bc}")
+         .append(".bar{height:10px;background:#2a3540;border-radius:5px;margin:6px 0 14px}")
+         .append(".fill{height:10px;background:#f5c518;border-radius:5px}")
+         .append(".src{color:#8fa3b0;font-size:13px;margin-top:18px}")
+         .append("</style></head><body>");
+        h.append("<h1>").append(title).append("</h1><div class='sub'>")
+         .append(esc(city)).append(" · 三星天气</div>");
+        if (snap == null || cur == null) {
+            h.append("<div class='card'>数据刷新中，请稍后重试。</div>");
+        } else if (kind.equals("aqi")) {
+            int aqi = aqiCap == null ? -1 : aqiCap.optInt("aqi", -1);
+            int pm25 = aqiCap == null ? -1 : aqiCap.optInt("pm25", -1);
+            int pm10 = aqiCap == null ? -1 : aqiCap.optInt("pm10", -1);
+            h.append("<div class='card'><div class='k'>空气质量指数 AQI</div>");
+            if (aqi >= 0) {
+                h.append("<div class='big'>").append(aqi).append("</div>")
+                 .append("<div>").append(aqi <= 50 ? "优" : aqi <= 100 ? "良"
+                        : aqi <= 150 ? "轻度污染" : "污染").append("</div>")
+                 .append("<div class='bar'><div class='fill' style='width:")
+                 .append(Math.min(100, aqi * 100 / 300)).append("%'></div></div>");
+            } else h.append("<div class='big'>--</div>");
+            if (pm25 >= 0) row(h, "PM2.5", pm25 + " 微克/立方米");
+            if (pm10 >= 0) row(h, "PM10", pm10 + " 微克/立方米");
+            h.append("</div>");
+        } else if (kind.equals("daily")) {
+            // v7.1.15: Apple 8d + OM fill to 15d; precip aligns
+            // homepage daily precip (captured), else OM/Apple
+            h.append("<div class='card'>");
+            JSONObject om = readOm(ctx, snap.optDouble("lat", Double.NaN),
+                    snap.optDouble("lon", Double.NaN));
+            JSONObject homePrecip = aqiCap == null ? null
+                    : aqiCap.optJSONObject("dailyPrecip");
+            java.time.LocalDate start = java.time.LocalDate.now(
+                    java.time.ZoneId.of("Asia/Shanghai"));
+            java.util.Map<String, JSONObject> appleByDate =
+                    new java.util.HashMap<>();
+            if (daily != null) for (int i = 0; i < daily.length(); i++) {
+                JSONObject d = daily.optJSONObject(i);
+                if (d == null) continue;
+                String t = d.optString("time", "");
+                if (t.length() >= 10) appleByDate.put(t.substring(0, 10), d);
+            }
+            for (int i = 0; i < 15; i++) {
+                String date = start.plusDays(i).toString();
+                JSONObject d = appleByDate.get(date);
+                JSONObject o = omDaily(om, date);
+                JSONObject use = d != null ? d : o;
+                if (use == null) continue;
+                String precip;
+                if (homePrecip != null && homePrecip.has(date)) {
+                    precip = homePrecip.optInt(date) + "%";
+                } else if (o != null && o.has("precipProb")) {
+                    precip = fmtNum(o, "precipProb", "%");
+                } else precip = fmtNum(use, "precipProb", "%");
+                String uv = use.has("uv") ? fmtNum(use, "uv", "")
+                        : (o == null ? "" : fmtNum(o, "uv", ""));
+                row(h, date.substring(5),
+                        fmtNum(use, "minC", "°") + " / " + fmtNum(use, "maxC", "°")
+                        + "  降水" + precip + "  紫外线" + uv);
+            }
+            h.append("</div>");
+        } else if (kind.equals("hourly") || kind.equals("precip")) {
+            h.append("<div class='card'>");
+            if (hourly != null) for (int i = 0; i < Math.min(24, hourly.length()); i++) {
+                JSONObject o = hourly.optJSONObject(i);
+                if (o == null) continue;
+                String t = o.optString("time", "");
+                String hh = t.length() >= 16 ? t.substring(11, 16) : t;
+                if (kind.equals("precip")) {
+                    int pp = (int) Math.round(o.optDouble("precipProb", 0));
+                    h.append("<div class='row'><span class='k'>").append(hh)
+                     .append("</span><span>").append(pp).append("%</span></div>")
+                     .append("<div class='bar'><div class='fill' style='width:")
+                     .append(pp).append("%'></div></div>");
+                } else {
+                    row(h, hh, fmtNum(o, "tempC", "°")
+                            + "  降水" + fmtNum(o, "precipProb", "%"));
+                }
+            }
+            h.append("</div>");
+        } else if (kind.equals("sun") || kind.equals("moon")) {
+            h.append("<div class='card'>");
+            JSONObject d0 = daily != null && daily.length() > 0
+                    ? daily.optJSONObject(0) : null;
+            if (d0 != null) {
+                row(h, "日出", timePart(d0.optString("sunrise", "")));
+                row(h, "日落", timePart(d0.optString("sunset", "")));
+            }
+            if (aqiCap != null) {
+                row(h, "月出", aqiCap.optString("moonrise", ""));
+                row(h, "月落", aqiCap.optString("moonset", ""));
+            }
+            h.append("</div>");
+        } else {
+            // uv/humidity/wind/pressure/visibility/dew/today: big value + hourly chart
+            String key, unit, label;
+            switch (kind) {
+                case "uv": key = "uv"; unit = ""; label = "当前紫外线指数"; break;
+                case "humidity": key = "humidity"; unit = "%"; label = "当前湿度"; break;
+                case "wind": key = "windKmh"; unit = " km/h"; label = "当前风速"; break;
+                case "pressure": key = "pressureHpa"; unit = " hPa"; label = "当前气压"; break;
+                case "visibility": key = "visibilityKm"; unit = " km"; label = "当前能见度"; break;
+                case "dew": key = "dewC"; unit = "°"; label = "当前露点"; break;
+                default: key = "tempC"; unit = "°"; label = "当前温度";
+            }
+            // v7.1.15 detail big value = tile value (captured idx)
+            int tileType = kind.equals("pressure") ? 58
+                    : kind.equals("dew") ? 59
+                    : kind.equals("humidity") ? 27
+                    : kind.equals("wind") ? 18
+                    : kind.equals("visibility") ? 24
+                    : kind.equals("uv") ? 1 : -1;
+            String bigVal = fmtNum(cur, key, unit);
+            double tileVal = Double.NaN;
+            if (aqiCap != null && tileType > 0
+                    && aqiCap.has("idx_" + tileType)) {
+                tileVal = aqiCap.optDouble("idx_" + tileType, Double.NaN);
+                if (!Double.isNaN(tileVal)) {
+                    if (kind.equals("wind")) {
+                        double lv = aqiCap.optDouble("idx_18_level", -1);
+                        bigVal = lv >= 0 && lv <= 2 ? "微风"
+                                : lv > 2 ? Math.round(lv) + " 级"
+                                : windLevel(cur.optDouble("windKmh", 0)) + " 级";
+                    } else if (kind.equals("visibility") && tileVal >= 30) {
+                        bigVal = "无限制";
+                    } else {
+                        bigVal = Math.round(tileVal) + unit;
+                    }
+                }
+            }
+            h.append("<div class='card'><div class='k'>").append(label)
+             .append("</div><div class='big'>").append(esc(bigVal))
+             .append("</div>");
+            if (kind.equals("wind")) {
+                row(h, "阵风", fmtNum(cur, "windGustKmh", " km/h"));
+                row(h, "风向", cur.optString("windBearingCode", "").toUpperCase());
+                double lv2 = aqiCap == null ? -1
+                        : aqiCap.optDouble("idx_18_level", -1);
+                if (lv2 > 0) row(h, "风力等级", Math.round(lv2) + " 级");
+            }
+            if (kind.equals("uv")) row(h, "等级",
+                    cur.optInt("uv", 0) <= 2 ? "最弱" : cur.optInt("uv", 0) <= 5 ? "弱"
+                    : cur.optInt("uv", 0) <= 7 ? "中等" : "强");
+            if (kind.equals("humidity")) {
+                double dv = aqiCap == null ? Double.NaN
+                        : aqiCap.optDouble("idx_59", Double.NaN);
+                row(h, "露点", Double.isNaN(dv) ? fmtNum(cur, "dewC", "°")
+                        : Math.round(dv) + "°");
+            }
+            h.append("</div><div class='card'><div class='k'>未来24小时</div>");
+            {
+                // v7.1.15 chart data: Apple hourly where present,
+                // OM hourly fills pressure/dew/visibility; series
+                // offset-calibrated so first point = tile value
+                JSONObject om = readOm(ctx, snap.optDouble("lat", Double.NaN),
+                        snap.optDouble("lon", Double.NaN));
+                List<JSONObject> omH = omHourly(om);
+                long nowMs = System.currentTimeMillis();
+                List<double[]> pts = new ArrayList<>(); // epoch, value
+                List<String> labels = new ArrayList<>();
+                java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
+                for (int i = 0; i < 24; i += 2) {
+                    long target = nowMs + i * 3600_000L;
+                    Double v = null;
+                    if (hourly != null) {
+                        long bd = Long.MAX_VALUE;
+                        for (int j = 0; j < hourly.length(); j++) {
+                            JSONObject o = hourly.optJSONObject(j);
+                            if (o == null || !o.has(key)) continue;
+                            long t = Util.parseEpochMs(o.optString("time", null));
+                            if (t <= 0) continue;
+                            long diff = Math.abs(t - target);
+                            if (diff < bd) { bd = diff; v = o.optDouble(key); }
+                        }
+                        if (bd > 90L * 60L * 1000L) v = null;
+                    }
+                    if (v == null) {
+                        long bd = Long.MAX_VALUE;
+                        for (JSONObject o : omH) {
+                            if (!o.has(key)) continue;
+                            long diff = Math.abs(o.optLong("epochMs") - target);
+                            if (diff < bd) { bd = diff; v = o.optDouble(key); }
+                        }
+                        if (bd > 90L * 60L * 1000L) v = null;
+                    }
+                    if (v == null) continue;
+                    pts.add(new double[]{target, v});
+                    labels.add(java.time.Instant.ofEpochMilli(target)
+                            .atZone(zone).toLocalTime().toString().substring(0, 5));
+                }
+                double offset = 0;
+                if (!Double.isNaN(tileVal) && !pts.isEmpty()
+                        && !kind.equals("wind")) {
+                    offset = tileVal - pts.get(0)[1];
+                }
+                double max = 0.001, min = Double.MAX_VALUE;
+                for (double[] pt : pts) {
+                    double v = pt[1] + offset;
+                    max = Math.max(max, v); min = Math.min(min, v);
+                }
+                for (int i = 0; i < pts.size(); i++) {
+                    double v = pts.get(i)[1] + offset;
+                    int w = max <= min ? 100
+                            : (int) Math.round((v - min) * 80 / (max - min)) + 20;
+                    if (kind.equals("humidity") || kind.equals("uv")) {
+                        w = (int) Math.round(v);
+                    }
+                    w = Math.max(2, Math.min(100, w));
+                    h.append("<div class='row'><span class='k'>")
+                     .append(labels.get(i)).append("</span><span>")
+                     .append(Math.round(v)).append(unit)
+                     .append("</span></div><div class='bar'><div class='fill' style='width:")
+                     .append(w).append("%'></div></div>");
+                }
+                if (pts.isEmpty()) {
+                    h.append("<div class='row'><span class='k'>数据刷新中</span></div>");
+                }
+            }
+            h.append("</div>");
+        }
+        h.append("<div class='src'>数据来源：三星天气</div></body></html>");
+        try {
+            return "data:text/html;charset=utf-8;base64,"
+                    + android.util.Base64.encodeToString(
+                            h.toString().getBytes(
+                                    java.nio.charset.StandardCharsets.UTF_8),
+                            android.util.Base64.NO_WRAP);
+        } catch (Throwable t) {
+            return "about:blank";
+        }
+    }
+
+    private static String timePart(String iso) {
+        return iso != null && iso.length() >= 16 ? iso.substring(11, 16) : "";
+    }
+
+    private static int windLevel(double kmh) {
+        double[] lim = {1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118};
+        for (int i = 0; i < lim.length; i++) if (kmh < lim[i]) return i;
+        return 12;
+    }
+
+    private static void row(StringBuilder h, String k, String v) {
+        if (v == null || v.isEmpty() || v.contains("NaN")) return;
+        h.append("<div class='row'><span class='k'>").append(esc(k))
+         .append("</span><span>").append(esc(v)).append("</span></div>");
+    }
+
+    private static String fmtNum(JSONObject o, String key, String unit) {
+        if (o == null || !o.has(key) || o.isNull(key)) return "";
+        double v = o.optDouble(key, Double.NaN);
+        if (Double.isNaN(v)) return "";
+        return Math.round(v) + unit;
+    }
+
+    // v7.1.4: native alert detail page from captured Samsung alerts.
+    // Matched alert (URL id == detailKey suffix) first, then others.
+    private static String alertDetailDataUrl(Context ctx, String url) {
+        String city = lastCurrentCity == null ? "" : lastCurrentCity;
+        java.util.List<String[]> items = new java.util.ArrayList<>();
+        String wantId = "";
+        try {
+            int i = url.indexOf("id=");
+            if (i >= 0) {
+                String rest = url.substring(i + 3);
+                int amp = rest.indexOf('&');
+                wantId = amp >= 0 ? rest.substring(0, amp) : rest;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(),
+                    "samsung_alerts.json");
+            String text = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            JSONObject root = new JSONObject(text);
+            if (city.isEmpty()) city = root.optString("city", "");
+            JSONArray arr = root.optJSONArray("alerts");
+            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                JSONObject a = arr.optJSONObject(i);
+                if (a == null) continue;
+                String desc = a.optString("eventDescription", "").trim();
+                if (desc.isEmpty()) continue;
+                String key = a.optString("detailKey", "");
+                items.add(new String[]{desc, key});
+            }
+        } catch (Throwable t) {
+            Util.log("samsung alert detail read failed: " + t);
+        }
+        // matched first
+        final String want = wantId;
+        java.util.Collections.sort(items, (a, b) -> {
+            boolean am = !want.isEmpty() && a[1].endsWith(want);
+            boolean bm = !want.isEmpty() && b[1].endsWith(want);
+            return am == bm ? 0 : (am ? -1 : 1);
+        });
+        StringBuilder h = new StringBuilder();
+        h.append("<!doctype html><html><head><meta charset='utf-8'>")
+         .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+         .append("<style>body{margin:0;padding:28px 22px;background:#101418;")
+         .append("color:#f2f5f7;font-family:sans-serif}")
+         .append("h1{font-size:26px;margin:0 0 6px}")
+         .append(".sub{color:#9fb0bc;font-size:14px;margin-bottom:22px}")
+         .append(".card{background:#1c242c;border-radius:18px;padding:20px;")
+         .append("margin-bottom:14px;border-left:5px solid #f5c518}")
+         .append(".desc{font-size:19px;line-height:1.65}")
+         .append(".src{color:#8fa3b0;font-size:13px;margin-top:18px}")
+         .append("</style></head><body>");
+        h.append("<h1>天气预警</h1><div class='sub'>")
+         .append(esc(city)).append(" · 三星天气官方预警</div>");
+        // v7.1.7: full official sections cached by fetchAlertFull
+        java.util.List<String[]> full = new java.util.ArrayList<>();
+        try {
+            java.io.File ff = new java.io.File(ctx.getFilesDir(),
+                    "samsung_alerts_full.json");
+            String ft = new String(java.nio.file.Files.readAllBytes(ff.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            JSONArray secs = new JSONObject(ft).optJSONArray("sections");
+            if (secs != null) for (int i = 0; i < secs.length(); i++) {
+                JSONObject s = secs.optJSONObject(i);
+                if (s != null) full.add(new String[]{
+                        s.optString("title", ""), s.optString("body", "")});
+            }
+        } catch (Throwable ignored) {}
+        if (items.isEmpty() && full.isEmpty()) {
+            h.append("<div class='card'><div class='desc'>")
+             .append("暂无预警详情，请下拉刷新后重试。</div></div>");
+        } else if (!full.isEmpty()) {
+            // matched alert type first, then all sections
+            String[] kws = {"大雾", "道路结冰", "寒潮", "大风", "暴雪", "暴雨"};
+            String wantKw = "";
+            if (!items.isEmpty()) for (String k : kws) {
+                if (items.get(0)[0].contains(k)) { wantKw = k; break; }
+            }
+            final String wk = wantKw;
+            java.util.Collections.sort(full, (a, b) -> {
+                boolean am = !wk.isEmpty() && a[0].contains(wk);
+                boolean bm = !wk.isEmpty() && b[0].contains(wk);
+                return am == bm ? 0 : (am ? -1 : 1);
+            });
+            // v7.1.15 filter expired: only sections matching a
+            // currently-active alert type, and published <36h ago
+            // (寒潮 12-22 section lingered after expiry)
+            java.util.Set<String> activeKws = new java.util.HashSet<>();
+            for (String[] it : items) for (String k : kws) {
+                if (it[0].contains(k)) activeKws.add(k);
+            }
+            java.util.List<String[]> kept = new ArrayList<>();
+            for (String[] sec : full) {
+                boolean typeOk = activeKws.isEmpty();
+                for (String k : activeKws) if (sec[0].contains(k)) typeOk = true;
+                if (!typeOk) continue;
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})")
+                        .matcher(sec[1]);
+                if (m.find()) {
+                    try {
+                        long pub = java.time.LocalDateTime.of(
+                                Integer.parseInt(m.group(1)),
+                                Integer.parseInt(m.group(2)),
+                                Integer.parseInt(m.group(3)),
+                                Integer.parseInt(m.group(4)),
+                                Integer.parseInt(m.group(5)))
+                                .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                .toInstant().toEpochMilli();
+                        if (System.currentTimeMillis() - pub
+                                > 36L * 3600L * 1000L) continue;
+                    } catch (Throwable ignored) {}
+                }
+                kept.add(sec);
+            }
+            full = kept;
+            if (full.isEmpty()) {
+                for (String[] it : items) {
+                    h.append("<div class='card'><div class='desc'>")
+                     .append(esc(it[0])).append("</div></div>");
+                }
+            }
+            for (String[] s : full) {
+                h.append("<div class='card'><div class='desc'><b>")
+                 .append(esc(s[0])).append("</b></div>")
+                 .append("<div style='font-size:16px;line-height:1.7;")
+                 .append("margin-top:10px;white-space:pre-wrap'>")
+                 .append(esc(s[1])).append("</div></div>");
+            }
+        } else {
+            for (String[] it : items) {
+                h.append("<div class='card'><div class='desc'>")
+                 .append(esc(it[0])).append("</div></div>");
+            }
+        }
+        h.append("<div class='src'>数据来源：国家预警信息发布中心 · 三星天气官方预警</div>")
+         .append("</body></html>");
+        try {
+            return "data:text/html;charset=utf-8,"
+                    + java.net.URLEncoder.encode(h.toString(), "UTF-8")
+                            .replace("+", "%20");
+        } catch (Throwable t) {
+            return "about:blank";
+        }
+    }
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("&", "&amp;")
+                .replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    private static void injectWebTemps(android.webkit.WebView wv,
+                                       boolean urlCurrent) {
+        try {
+            // v7.0.1: ad-hide runs on every detail page even without a
+            // fresh Apple snapshot; temp rewrite stays current-city only
+            // (temp=9999 sentinel = skip).
+            JSONObject snap = freshSnapshot();
+            JSONObject cur = snap == null ? null : snap.optJSONObject("current");
+            JSONArray daily = snap == null ? null : snap.optJSONArray("daily");
+            int temp = cur == null ? 9999 : (int) Math.round(cur.optDouble("tempC"));
+            int feels = cur != null && cur.has("feelsC")
+                    ? (int) Math.round(cur.optDouble("feelsC")) : temp;
+            int max = temp, min = temp;
+            if (daily != null && daily.length() > 0) {
+                JSONObject d0 = daily.optJSONObject(0);
+                if (d0 != null) {
+                    if (d0.has("maxC")) max = (int) Math.round(d0.optDouble("maxC"));
+                    if (d0.has("minC")) min = (int) Math.round(d0.optDouble("minC"));
+                }
+            }
+            String city = lastCurrentCity == null ? "" : lastCurrentCity.replace("'", "");
+            double snapLat = snap == null ? 0 : snap.optDouble("lat", 0);
+            double snapLon = snap == null ? 0 : snap.optDouble("lon", 0);
+            // v1.8: H5 uses ℃ (U+2103) single glyph, not °C; v1.7 regex
+            // never matched (log 2026-12-24: js injected x4, DOM unchanged).
+            // Rewrite: main temp = largest-font pure-number/℃ element,
+            // range = a℃/b℃, feels = ℃ node near 体感温度 label.
+            // MutationObserver + interval re-apply vs Vue re-render.
+            // Return hit count string for log verification.
+            // v1.9 (bug 2026-12-24 08:17 screenshot): v1.8 JS DID hit
+            // main:-23->-14@56.16 at 08:14, but screenshot later showed
+            // -23 again: H5 SPA tab switch / late Vue re-render restored
+            // native temp, 8s log already "nocity" (tab without city
+            // header), observer on body missed body replacement.
+            // Fixes: city confirmed once per document stays confirmed
+            // (SPA tabs), observer on documentElement, 1.5s interval,
+            // Java re-injects up to 120s. ONLY main temp rewritten:
+            // range stays native -15/-31 = 15-day page (user: accurate),
+            // shadow feels-like -29 untouched, range/feels never hit
+            // in v1.8 anyway (separate DOM nodes).
+            String js = "(function(){try{"
+                    + "if(!document.body)return 'nobody';"
+                    + (urlCurrent ? "window.__appleCityOk=1;" : "")
+                    + "if('" + city + "'&&document.body.innerText.indexOf('" + city + "')>=0)"
+                    + "window.__appleCityOk=1;"
+                    + "window.__appleVals={t:" + temp + "};"
+                    + "function hideAds(){var n=0;try{var KW=['大家都在看','广告','推广','推荐阅读','热门推荐','猜你喜欢','相关推荐','精选推荐','资讯','新闻','下载APP','下载App','打开APP','打开App','关注我们','版权所有','备案号','信息流','热搜','排行榜','视频推荐','直播'];var WK=['实况','逐小时','15日','生活指数','日出日落','天气地图','体感温度','空气质量','降水','湿度','气压','紫外线','能见度','风向','风力'];function hasW(t){for(var i=0;i<WK.length;i++)if(t.indexOf(WK[i])>=0)return true;return false;}function hide(e){if(e&&e.style&&e.style.display!=='none'){e.style.setProperty('display','none','important');n++;}}var fr=document.querySelectorAll('iframe');for(var i=0;i<fr.length;i++)hide(fr[i]);var all=document.body.querySelectorAll('*');for(var i=0;i<all.length;i++){var e=all[i];var ci=((e.className&&e.className.toString)?e.className.toString():'')+' '+(e.id||'');if(/(^|[-_ ])(ad|ads|advert|banner|promo|promotion|recommend|news|feed|popup|modal|download|float|hongbao|redpacket)([-_ ]|$)/i.test(ci)){var t=e.innerText||'';if(!hasW(t)||t.length<80)hide(e);}}for(var i=0;i<all.length;i++){var e=all[i];if(e.children.length>0)continue;var tx=(e.textContent||'').trim();if(!tx||tx.length>40)continue;var hit=false;for(var k=0;k<KW.length;k++)if(tx.indexOf(KW[k])>=0){hit=true;break;}if(!hit)continue;var cur=e;for(var d=0;d<7&&cur&&cur.parentElement&&cur.parentElement!==document.body;d++){var par=cur.parentElement;var pt=par.innerText||'';if(hasW(pt)&&pt.length>120)break;cur=par;}hide(cur);}for(var i=0;i<all.length;i++){var e=all[i];try{var st=getComputedStyle(e);if(st.position==='fixed'||st.position==='sticky'){var t=e.innerText||'';if(/下载|打开|广告|推广|关注|红包|领取/.test(t)&&!hasW(t))hide(e);}}catch(_){}}}catch(_){}return n;}"
+
+                    // v7.1 (2026-12-24 user screenshot): weather-map tab
+                    // still Beijing. Root cause: H5 URL cityId=
+                    // Z_0101320601_S502 is provider fallback code that
+                    // renders Beijing server-side (verified: unknown
+                    // cityId -> Beijing page); l=lon+888,lat+888 in URL
+                    // is correct but map tab centres by cityId.
+                    // Fix in-page: rename every Beijing text node,
+                    // record API requests, find map object and
+                    // re-centre on snapshot coords, diag in log.
+                    + "window.__appleLat=" + snapLat + ";window.__appleLon=" + snapLon + ";"
+                    + "function hookNet(){if(window.__appleNet)return;window.__appleNet=1;window.__appleReq=[];"
+                    + "function rec(u){try{u=String(u);if(window.__appleReq.length<40&&window.__appleReq.indexOf(u)<0)window.__appleReq.push(u);}catch(_){}}"
+                    + "try{var of=window.fetch;if(of)window.fetch=function(u,o){rec(u&&u.url?u.url:u);return of.apply(this,arguments);};}catch(_){}"
+                    + "try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){rec(u);return oo.apply(this,arguments);};}catch(_){}}"
+                    + "function fixCity(){var n=0;try{if(document.title.indexOf('北京')>=0)document.title=document.title.split('北京市').join('" + city + "').split('北京').join('" + city + "');"
+                    + "var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var node;"
+                    + "while(node=w.nextNode()){var t=node.nodeValue;if(t&&t.indexOf('北京')>=0){node.nodeValue=t.split('北京市').join('" + city + "').split('北京').join('" + city + "');n++;}}}catch(_){}return n;}"
+                    + "function recenter(){var done=[];try{var la=window.__appleLat,lo=window.__appleLon;"
+                    + "function tryMap(m,name){if(!m||typeof m!=='object')return;"
+                    + "try{if(typeof m.setCenter==='function'){m.setCenter([lo,la]);done.push(name+':setCenter');}}catch(_){}"
+                    + "try{if(typeof m.setView==='function'){var z=9;try{z=m.getZoom?m.getZoom():9;}catch(_){}m.setView([la,lo],z);done.push(name+':setView');}}catch(_){}"
+                    + "try{if(typeof m.panTo==='function'&&typeof m.setCenter!=='function'&&typeof m.setView!=='function'){m.panTo([lo,la]);done.push(name+':panTo');}}catch(_){}}"
+                    + "var keys=Object.keys(window);for(var i=0;i<keys.length;i++){var k=keys[i];"
+                    + "if(!/map|amap|leaflet/i.test(k))continue;try{tryMap(window[k],k);}catch(_){}}"
+                    + "var els=document.querySelectorAll('[class*=map],[id*=map],[class*=Map],[id*=Map]');"
+                    + "for(var j=0;j<els.length;j++){var e=els[j];"
+                    + "for(var key in e){try{var val=e[key];if(val&&typeof val==='object'&&(typeof val.setCenter==='function'||typeof val.setView==='function'))tryMap(val,'el.'+key);}catch(_){}}"
+                    + "try{var vue=e.__vue__||e.__vue_app__;if(vue)tryMap(vue,'vue');}catch(_){}}"
+                    + "}catch(_){}return done.join(',');}"
+                    + "function diag(){try{var res=performance.getEntriesByType('resource').map(function(r){return r.name;})"
+                    + ".filter(function(u){return /zuimei|api|map|radar|rain|snow/i.test(u);}).slice(-12).join(' | ');"
+                    + "var g=Object.keys(window).filter(function(k){return /map|amap|leaflet|vue/i.test(k);}).slice(0,20).join(',');"
+                    + "return ' href='+location.href+' globals='+g+' req='+(window.__appleReq||[]).join(' | ')+' res='+res;}catch(e){return ' diagerr='+e.message;}}"
+                    + "function apply(){var v=window.__appleVals;hookNet();"
+                    + "if(!document.body)return 'nobody';"
+                    + (urlCurrent ? "window.__appleCityOk=1;" : "")
+                    + "if('" + city + "'&&document.body.innerText.indexOf('" + city + "')>=0)"
+                    + "window.__appleCityOk=1;"
+                    + "var ads=hideAds();"
+                    + "if(!window.__appleCityOk||v.t>9000)return 'nocity ads='+ads;"
+                    // v3.1: provider fallback header 北京市 on the
+                    // il=1 current page -> rename to current city.
+                    + (urlCurrent
+                        ? "var fixed=fixCity();var rc=recenter();"
+                        : "var fixed=0;var rc='';")
+                    + "var els=document.body.querySelectorAll('*');"
+                    + "var best=null,bestSize=0;"
+                    + "for(var i=0;i<els.length;i++){var e=els[i];"
+                    + "if(e.children.length>0)continue;"
+                    + "var tx=(e.textContent||'').trim();"
+                    + "if(!/^-?\\d+(℃|°C?)?$/.test(tx))continue;"
+                    + "var fs=parseFloat(getComputedStyle(e).fontSize)||0;"
+                    + "if(fs>bestSize){best=e;bestSize=fs;}}"
+                    + "if(!best)return 'nomain fixed='+fixed+' rc='+rc+diag();"
+                    + "var bt=best.textContent.trim();"
+                    + "if(parseInt(bt,10)!==v.t)"
+                    + "best.textContent=bt.replace(/-?\\d+/,String(v.t));"
+                    + "var it=document.body.innerText||'';"
+                    + "return 'main:'+bt+'->'+best.textContent.trim()+'@'+bestSize"
+                    + "+' ads='+ads+' beijing='+(it.indexOf('北京市')>=0)"
+                    + "+' adtext='+(it.indexOf('大家都在看')>=0)"
+                    + "+' city='+(it.indexOf('" + city + "')>=0)"
+                    + "+' fixed='+fixed+' rc='+rc+diag();}"
+                    + "var r=apply();"
+                    + "if(!window.__appleObs19){window.__appleObs19=1;"
+                    + "new MutationObserver(function(){"
+                    + "clearTimeout(window.__appleT);"
+                    + "window.__appleT=setTimeout(apply,200);})"
+                    + ".observe(document.documentElement,"
+                    + "{childList:true,subtree:true,characterData:true});"
+                    + "setInterval(apply,1500);}"
+                    + "return 'hits='+r;"
+                    + "}catch(e){return 'err:'+e.message;}})()";
+            wv.evaluateJavascript(js, value ->
+                    Util.log("samsung web detail js result=" + value));
+            Util.log("samsung web detail js injected temp=" + temp
+                    + " feels=" + feels + " max=" + max + " min=" + min
+                    + " city=" + city);
+        } catch (Throwable t) { Util.log("samsung web inject failed: " + t); }
+    }
+
+    // v1.3: snapshot arrives by push broadcast (provider may be
+    // visibility-filtered). Cache in memory + daemonapp filesDir.
+    private static void ensurePushReceiver(Context ctx) {
+        if (receiverRegistered) return;
+        receiverRegistered = true;
+        try {
+            BroadcastReceiver r = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    try {
+                        String payload = i.getStringExtra("payload");
+                        if (payload == null || payload.isEmpty()) return;
+                        pushedPayload = payload;
+                        java.io.File f = new java.io.File(c.getFilesDir(), "apple_snapshot.json");
+                        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                            out.write(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        }
+                        Util.log("samsung push snapshot received len=" + payload.length());
+                    } catch (Throwable e) { Util.log("samsung push receive failed: " + e); }
+                }
+            };
+            IntentFilter filter = new IntentFilter(Util.ACTION_PUSH);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(r, filter);
+            }
+            Util.log("samsung push receiver registered");
+        } catch (Throwable e) {
+            receiverRegistered = false;
+            Util.log("samsung push receiver register failed: " + e);
+        }
+    }
+
+    // v1.5: FileObserver on the bridged file (CLOSE_WRITE/MOVED_TO from
+    // the root bridge script) preloads the parsed snapshot into memory so
+    // the next Weather construction injects without file I/O delay.
+    private static void ensureBridgeObserver(final Context ctx) {
+        if (bridgeObserver != null) return;
+        try {
+            final String dir = ctx.getFilesDir().getAbsolutePath();
+            android.os.FileObserver fo = new android.os.FileObserver(dir,
+                    android.os.FileObserver.CLOSE_WRITE
+                            | android.os.FileObserver.MOVED_TO) {
+                @Override public void onEvent(int event, String path) {
+                    if (!"apple_forecast.json".equals(path)) return;
+                    try {
+                        java.io.File f = new java.io.File(dir, "apple_forecast.json");
+                        if (!f.exists() || f.length() == 0 || f.length() > 4_000_000L) return;
+                        String text = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                                java.nio.charset.StandardCharsets.UTF_8);
+                        JSONObject snap = ForecastConvert.convert(text);
+                        if (snap != null) {
+                            bridgedCache = snap;
+                            Util.log("samsung bridge observer updated cache ageMin="
+                                    + ((System.currentTimeMillis()
+                                            - snap.optLong("updatedAtMs", 0)) / 60000));
+                        }
+                    } catch (Throwable e) {
+                        Util.log("samsung bridge observer failed: " + e);
+                    }
+                }
+            };
+            fo.startWatching();
+            bridgeObserver = fo;
+            Util.log("samsung bridge observer watching " + dir);
+        } catch (Throwable e) {
+            Util.log("samsung bridge observer start failed: " + e);
+        }
+    }
+
+    // v1.5 root file bridge: neither daemonapp (uid 10304) nor this module
+    // is in the KernelSU allowlist (verified on device 2026-12-24), so an
+    // su call from this process would pop a root approval dialog. Instead
+    // a root service.d script (apple-weather-bridge.sh) copies Hello's
+    // forecast.json into this app's filesDir as apple_forecast.json
+    // (chown daemonapp + restorecon). On refresh we parse that file here;
+    // no su, no popup, no Hello process needed. v1.4 push/file/provider
+    // snapshot kept as fallback; freshest candidate wins.
+    private static JSONObject readSnapshot(Context ctx) {
+        ensurePushReceiver(ctx);
+        ensureBridgeObserver(ctx);
+        JSONObject best = bridgedCache;
+        String bestSrc0 = best == null ? null : "root-bridge cache";
+        String bestSrc = bestSrc0;
+        // 1) root-bridged forecast.json copies + direct path (plain read,
+        //    normally SELinux-denied, harmless if it fails)
+        String[] forecastPaths = {
+                new java.io.File(ctx.getFilesDir(), "apple_forecast.json").getAbsolutePath(),
+                "/data/local/tmp/apple_forecast.json",
+                "/data/data/" + Util.PKG_HELLO + "/files/forecast.json",
+        };
+        for (String path : forecastPaths) {
+            try {
+                java.io.File f = new java.io.File(path);
+                if (!f.exists() || f.length() == 0 || f.length() > 4_000_000L) continue;
+                String text = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                JSONObject snap = ForecastConvert.convert(text);
+                if (snap != null && (best == null
+                        || snap.optLong("updatedAtMs", 0) > best.optLong("updatedAtMs", 0))) {
+                    best = snap;
+                    bestSrc = "root-bridge " + path;
+                }
+            } catch (Throwable ignored) {}
+        }
+        // 2) v1.4 fallback: push broadcast cache / local snapshot / provider
+        try {
+            String payload = pushedPayload;
+            if (payload == null) {
+                java.io.File f = new java.io.File(ctx.getFilesDir(), "apple_snapshot.json");
+                if (f.exists() && f.length() > 0 && f.length() < 4_000_000L) {
+                    payload = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8);
+                }
+            }
+            if (payload != null) {
+                JSONObject snap = new JSONObject(payload);
+                if (best == null
+                        || snap.optLong("updatedAtMs", 0) > best.optLong("updatedAtMs", 0)) {
+                    best = snap;
+                    bestSrc = "push/file";
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (best == null) {
+            try (Cursor c = ctx.getContentResolver().query(BridgeProvider.URI_SNAPSHOT, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String payload = c.getString(0);
+                    if (payload != null) { best = new JSONObject(payload); bestSrc = "provider"; }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (best != null) {
+            long ageMin = (System.currentTimeMillis() - best.optLong("updatedAtMs", 0)) / 60000;
+            Util.log("samsung snapshot src=" + bestSrc + " ageMin=" + ageMin);
+        }
+        return best;
+    }
+
+    private static void inject(Object weather) throws Exception {
+        if (weather == null) return;
+        synchronized (DONE) {
+            if (DONE.contains(weather)) return;
+            DONE.add(weather);
+        }
+        Context ctx = Util.currentContext();
+        if (ctx == null) return;
+        if (!legacyCleaned) {
+            legacyCleaned = true;
+            try {
+                java.io.File[] fs = ctx.getFilesDir().listFiles();
+                if (fs != null) for (java.io.File f : fs) {
+                    if (f.getName().toLowerCase().contains("qweather")) f.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        Object location = Util.get(weather, "location");
+        double lat = Double.NaN, lon = Double.NaN;
+        String city = null;
+        String locKey = null, locId = null, state = null;
+        Object priority = null;
+        if (location != null) {
+            Float la = Util.asFloat(Util.get(location, "latitude"));
+            Float lo = Util.asFloat(Util.get(location, "longitude"));
+            if (la != null) lat = la;
+            if (lo != null) lon = lo;
+            city = Util.asString(Util.get(location, "cityName"));
+            locKey = Util.asString(Util.get(location, "key"));
+            locId = Util.asString(Util.get(location, "id"));
+            state = Util.asString(Util.get(location, "stateName"));
+            priority = Util.get(location, "priority");
+        }
+        // v3.9: capture Samsung official alerts for Apple UI (user:
+        // 预警调用三星自己的). Current-location entry only; runs even
+        // if Apple snapshot is stale so alerts never depend on Apple src.
+        if ((locKey != null && locKey.contains("current"))
+                || (locId != null && locId.contains("current"))) {
+            captureAlerts(ctx, weather, city);
+        }
+        // v7.1.2 (user: system-level kill zuimeitianqi): strip BW H5
+        // entry points from every Weather object so detail taps stay
+        // native; runs regardless of Apple snapshot freshness.
+        stripZuimei(weather);
+        JSONObject snap = readSnapshot(ctx);
+        if (snap == null) { Util.log("samsung: no apple snapshot yet, fallback"); return; }
+        long age = System.currentTimeMillis() - snap.optLong("updatedAtMs", 0);
+        if (age < 0 || age > Util.SNAPSHOT_TTL_MS) {
+            Util.log("samsung: snapshot stale ageMin=" + (age / 60000) + ", fallback");
+            return;
+        }
+        JSONObject cur = snap.optJSONObject("current");
+        if (cur == null || !cur.has("tempC")) return;
+        JSONArray daily = snap.optJSONArray("daily");
+
+        // v1.6 city guard (bug 2026-12-24: Balikun Apple temp injected
+        // into saved Ezhou page, -14C). Samsung Weather objects exist per
+        // saved city; the Apple snapshot is only for the phone's current
+        // place. Inject ONLY when this Weather is the current-location
+        // entry (key/id "cityId:current", verified in WeatherClock DB)
+        // or its coordinates are within 100km of the snapshot coords.
+        // Saved cities keep Samsung native temperature.
+        boolean isCurrent = (locKey != null && locKey.contains("current"))
+                || (locId != null && locId.contains("current"));
+        double snapLat = snap.optDouble("lat", Double.NaN);
+        double snapLon = snap.optDouble("lon", Double.NaN);
+        boolean nearSnapshot = false;
+        double distKm = -1;
+        if (!Double.isNaN(lat) && !Double.isNaN(lon)
+                && !Double.isNaN(snapLat) && !Double.isNaN(snapLon)
+                && (lat != 0 || lon != 0)) {
+            distKm = haversineKm(lat, lon, snapLat, snapLon);
+            nearSnapshot = distKm <= 100.0;
+        }
+        if (!isCurrent && !nearSnapshot) {
+            // v7.1.15: saved cities were DB clones of current city
+            // (hourly/daily identical to Shanghu). Inject real
+            // Open-Meteo data for the saved city's own coords.
+            injectSavedCity(ctx, weather, city, lat, lon);
+            return;
+        }
+        // v7.1.15: yesterday + OM supplement for current city
+        ensureOm(ctx, snapLat, snapLon);
+
+        Object currentObs = Util.get(weather, "currentObservation");
+        Object condition = currentObs == null ? null : Util.get(currentObs, "condition");
+
+        long now = System.currentTimeMillis();
+        if (now - lastSampleLogMs > 5 * 60 * 1000L) {
+            lastSampleLogMs = now;
+            logSample(weather, condition, city, lat, lon, cur, age);
+        }
+
+        // v2.0 (user 2026-12-24): restore Apple hourly + daily injection
+        // (v1.5 minimal only-current made later days fall back to Samsung
+        // native, user不满). Current-location city only (guard above).
+        // Icon/text/indexes/alerts/AQI stay Samsung native.
+        if (condition != null) {
+            Util.set(condition, "temp", (float) cur.optDouble("tempC"));
+            if (cur.has("feelsC")) {
+                Util.set(condition, "feelsLikeTemp", (float) cur.optDouble("feelsC"));
+            }
+            if (daily != null && daily.length() > 0) {
+                JSONObject d0 = daily.optJSONObject(0);
+                if (d0 != null) {
+                    if (d0.has("maxC")) Util.set(condition, "maxTemp", (float) d0.optDouble("maxC"));
+                    if (d0.has("minC")) Util.set(condition, "minTemp", (float) d0.optDouble("minC"));
+                }
+            }
+        }
+
+        // v7.1.5 (user): 已更新时间跟刷新一起变 — sync update/publish
+        // times to Apple snapshot fetchedAt so footer time advances
+        // every refresh instead of staying at old BW cache time.
+        try {
+            long fetchedAt = snap.optLong("updatedAtMs", 0);
+            if (fetchedAt > 0) {
+                if (location != null) Util.set(location, "updateTime", fetchedAt);
+                Object ft = currentObs == null ? null : Util.get(currentObs, "time");
+                if (ft != null) {
+                    Util.set(ft, "updateTime", fetchedAt);
+                    Util.set(ft, "publishTime", fetchedAt);
+                    Util.set(ft, "expireTime", fetchedAt + 30L * 60L * 1000L);
+                }
+                Util.log("samsung updatedTime synced fetchedAt=" + fetchedAt);
+            }
+        } catch (Throwable t) {
+            Util.log("samsung updatedTime sync failed: " + t);
+        }
+
+        try {
+            JSONObject om = readOm(ctx, snapLat, snapLon);
+            JSONObject y = omDaily(om, java.time.LocalDate.now(
+                    java.time.ZoneId.of("Asia/Shanghai")).minusDays(1).toString());
+            if (y != null && condition != null) {
+                Util.set(condition, "yesterdayMaxTemp", (float) y.optDouble("maxC"));
+                Util.set(condition, "yesterdayMinTemp", (float) y.optDouble("minC"));
+                Util.log("samsung yesterday fixed max=" + y.optDouble("maxC")
+                        + " min=" + y.optDouble("minC"));
+            }
+        } catch (Throwable t) { Util.log("samsung yesterday fix failed: " + t); }
+        injectHourlyDaily(weather, snap);
+
+        if (isCurrent && city != null) lastCurrentCity = city;
+        // alerts: keep Samsung native, never overwrite
+        Util.log("samsung injected apple tempC=" + cur.optDouble("tempC")
+                + " city=" + city + " key=" + locKey
+                + " isCurrent=" + isCurrent + " distKm=" + distKm
+                + " ageMin=" + (age / 60000));
+    }
+
+    private static void stripZuimei(Object weather) {
+        try {
+            // v7.1.5 (user): footer provider label must read 三星天气,
+            // never 最美天气 (old BW cache) — set on every Weather.
+            Util.set(weather, "providerName", "三星天气");
+            int n = 0;
+            for (String f : new String[]{"webMenus", "videos", "todayStories",
+                    "lifeStyleContent"}) {
+                Object v = Util.get(weather, f);
+                if (v instanceof List && !((List<?>) v).isEmpty()) {
+                    Util.set(weather, f, new ArrayList<>());
+                    n++;
+                }
+            }
+            Object links = Util.get(weather, "links");
+            if (links instanceof java.util.Map
+                    && !((java.util.Map<?, ?>) links).isEmpty()) {
+                Util.set(weather, "links", new java.util.HashMap<>());
+                n++;
+            }
+            Object cur = Util.get(weather, "currentObservation");
+            if (cur != null && Util.get(cur, "webUrl") != null) {
+                Util.set(cur, "webUrl", "https://samsung-h5.zuimeitianqi.com/page/zh/today.html"); n++;
+            }
+            for (String f : new String[]{"hourlyObservations", "dailyObservations"}) {
+                List<Object> obs = Util.asList(Util.get(weather, f));
+                String page = f.startsWith("hourly") ? "hourly.html" : "daily.html";
+                if (obs != null) for (Object o : obs) {
+                    if (o != null) {
+                        Util.set(o, "webUrl",
+                                "https://samsung-h5.zuimeitianqi.com/page/zh/" + page);
+                        n++;
+                    }
+                }
+            }
+            // v7.1.14: per-section detail urls (all were today.html,
+            // every submodule opened same page)
+            if (cur != null) {
+                List<Object> idxs = Util.asList(Util.get(cur, "indexList"));
+                if (idxs != null) for (Object ix : idxs) {
+                    if (ix == null) continue;
+                    Object tp = Util.get(ix, "type");
+                    int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+                    String page;
+                    switch (t) {
+                        case 1: page = "uv.html"; break;
+                        case 27: page = "humidity.html"; break;
+                        case 18: page = "wind.html"; break;
+                        case 58: page = "pressure.html"; break;
+                        case 59: page = "dew.html"; break;
+                        case 24: page = "visibility.html"; break;
+                        case 16: case 17: case 26: page = "aqi.html"; break;
+                        case 13: case 14: page = "sun.html"; break;
+                        case 55: case 56: case 57: page = "moon.html"; break;
+                        case 46: case 47: case 48: page = "precip.html"; break;
+                        default: page = "today.html";
+                    }
+                    Util.set(ix, "webUrl",
+                            "https://samsung-h5.zuimeitianqi.com/page/zh/" + page);
+                    n++;
+                }
+            }
+            if (n > 0) Util.log("samsung zuimei stripped fields=" + n);
+        } catch (Throwable t) {
+            Util.log("samsung zuimei strip failed: " + t);
+        }
+    }
+
+    // v2.0: Apple hourly/daily into Samsung hourlyObservations /
+    // dailyObservations, matched by observation epochTime (ForecastTime
+    // .epochTime, sec or ms) against snapshot ISO times. Hourly: nearest
+    // Apple hour within 45min sets condition.temp/feelsLikeTemp. Daily:
+    // same calendar date (Asia/Shanghai) sets dayCondition max/temp and
+    // nightCondition min/temp from Apple maxC/minC.
+    private static void injectHourlyDaily(Object weather, JSONObject snap) {
+        try {
+            int hHit = 0, dHit = 0;
+            String hFirst = "", dFirst = "";
+            JSONArray hourly = snap.optJSONArray("hourly");
+            List<Object> hObs = Util.asList(Util.get(weather, "hourlyObservations"));
+            if (hourly != null && hObs != null) {
+                for (Object obs : hObs) {
+                    if (obs == null) continue;
+                    long epoch = obsEpochMs(obs);
+                    if (epoch <= 0) continue;
+                    JSONObject best = null;
+                    long bestDiff = Long.MAX_VALUE;
+                    for (int i = 0; i < hourly.length(); i++) {
+                        JSONObject h = hourly.optJSONObject(i);
+                        if (h == null || !h.has("tempC")) continue;
+                        long t = Util.parseEpochMs(h.optString("time", null));
+                        if (t <= 0) continue;
+                        long diff = Math.abs(t - epoch);
+                        if (diff < bestDiff) { bestDiff = diff; best = h; }
+                    }
+                    if (best == null || bestDiff > 45L * 60L * 1000L) continue;
+                    Object cond = Util.get(obs, "condition");
+                    if (cond == null) continue;
+                    Util.set(cond, "temp", (float) best.optDouble("tempC"));
+                    if (best.has("feelsC")) {
+                        Util.set(cond, "feelsLikeTemp", (float) best.optDouble("feelsC"));
+                    }
+                    if (hHit == 0) hFirst = "epoch=" + epoch + " tempC=" + best.optDouble("tempC");
+                    hHit++;
+                }
+            }
+            JSONArray daily = snap.optJSONArray("daily");
+            List<Object> dObs = Util.asList(Util.get(weather, "dailyObservations"));
+            if (daily != null && dObs != null) {
+                java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
+                for (Object obs : dObs) {
+                    if (obs == null) continue;
+                    long epoch = obsEpochMs(obs);
+                    if (epoch <= 0) continue;
+                    String date = java.time.Instant.ofEpochMilli(epoch)
+                            .atZone(zone).toLocalDate().toString();
+                    JSONObject match = null;
+                    for (int i = 0; i < daily.length(); i++) {
+                        JSONObject d = daily.optJSONObject(i);
+                        if (d == null) continue;
+                        String t = d.optString("time", "");
+                        if (t.length() >= 10 && t.substring(0, 10).equals(date)) {
+                            match = d; break;
+                        }
+                    }
+                    if (match == null) {
+                        // v7.1.15 yesterday row / beyond Apple: OM
+                        Context ctx2 = Util.currentContext();
+                        JSONObject om = ctx2 == null ? null : readOm(ctx2,
+                                snap.optDouble("lat", Double.NaN),
+                                snap.optDouble("lon", Double.NaN));
+                        match = omDaily(om, date);
+                        if (match == null) continue;
+                    }
+                    Object day = Util.get(obs, "dayCondition");
+                    Object night = Util.get(obs, "nightCondition");
+                    if (match.has("maxC")) {
+                        float max = (float) match.optDouble("maxC");
+                        if (day != null) {
+                            Util.set(day, "maxTemp", max);
+                            Util.set(day, "temp", max);
+                        }
+                        if (night != null) Util.set(night, "maxTemp", max);
+                    }
+                    if (match.has("minC")) {
+                        float min = (float) match.optDouble("minC");
+                        if (night != null) {
+                            Util.set(night, "minTemp", min);
+                            Util.set(night, "temp", min);
+                        }
+                        if (day != null) Util.set(day, "minTemp", min);
+                    }
+                    if (dHit == 0) dFirst = "date=" + date
+                            + " maxC=" + match.optDouble("maxC", Double.NaN)
+                            + " minC=" + match.optDouble("minC", Double.NaN);
+                    dHit++;
+                }
+            }
+            Util.log("samsung hourly/daily injected hourlyHit=" + hHit
+                    + "/" + (hObs == null ? -1 : hObs.size()) + " " + hFirst
+                    + " dailyHit=" + dHit
+                    + "/" + (dObs == null ? -1 : dObs.size()) + " " + dFirst);
+        } catch (Throwable t) {
+            Util.log("samsung hourly/daily inject failed: " + t);
+        }
+    }
+
+    private static long obsEpochMs(Object obs) {
+        Object time = Util.get(obs, "time");
+        if (time == null) return 0L;
+        Object epoch = Util.get(time, "epochTime");
+        if (!(epoch instanceof Number)) return 0L;
+        long v = ((Number) epoch).longValue();
+        if (v > 1_000_000_000_000L) return v;
+        if (v > 1_000_000_000L) return v * 1000L;
+        return 0L;
+    }
+
+    private static double haversineKm(double lat1, double lon1,
+                                      double lat2, double lon2) {
+        double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return 2 * r * Math.asin(Math.min(1.0, Math.sqrt(a)));
+    }
+
+    private static void captureAlerts(Context ctx, Object weather, String city) {
+        try {
+            List<Object> alerts = Util.asList(Util.get(weather, "alerts"));
+            JSONArray arr = new JSONArray();
+            if (alerts != null) for (Object a : alerts) {
+                if (a == null) continue;
+                JSONObject o = new JSONObject();
+                o.put("eventDescription", Util.asString(Util.get(a, "eventDescription")));
+                o.put("phenomena", Util.asString(Util.get(a, "phenomena")));
+                o.put("significance", Util.asString(Util.get(a, "significance")));
+                o.put("category", Util.asString(Util.get(a, "category")));
+                o.put("detailKey", Util.asString(Util.get(a, "detailKey")));
+                o.put("linkURL", Util.asString(Util.get(a, "linkURL")));
+                Object sev = Util.get(a, "severityCode");
+                o.put("severityCode", sev instanceof Number ? ((Number) sev).intValue() : 0);
+                Object exp = Util.get(a, "expireTime");
+                o.put("expireTime", exp instanceof Number ? ((Number) exp).longValue() : 0L);
+                Object iss = Util.get(a, "issueTime");
+                long issMs = 0L;
+                if (iss instanceof Number) issMs = ((Number) iss).longValue();
+                else if (iss != null) {
+                    try { issMs = Long.parseLong(String.valueOf(iss).trim()); }
+                    catch (Throwable ignored) { issMs = Util.parseEpochMs(String.valueOf(iss)); }
+                }
+                if (issMs > 1_000_000_000L && issMs < 1_000_000_000_000L) issMs *= 1000L;
+                o.put("issueTime", issMs);
+                arr.put(o);
+            }
+            // v7.1.14 capture Samsung native AQI/PM/moon for detail pages
+            try {
+                Object co = Util.get(weather, "currentObservation");
+                Object cond = co == null ? null : Util.get(co, "condition");
+                List<Object> idxs = cond == null ? null
+                        : Util.asList(Util.get(cond, "indexList"));
+                JSONObject aq = new JSONObject();
+                if (idxs != null) for (Object ix : idxs) {
+                    if (ix == null) continue;
+                    Object tp = Util.get(ix, "type");
+                    int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+                    Object v = Util.get(ix, "value");
+                    int val = v instanceof Number ? Math.round(((Number) v).floatValue()) : -1;
+                    String lt = Util.asString(Util.get(ix, "levelText"));
+                    if (t == 26 && val >= 0) aq.put("aqi", val);
+                    else if (t == 17 && val >= 0) aq.put("pm25", val);
+                    else if (t == 16 && val >= 0) aq.put("pm10", val);
+                    else if (t == 55 && lt != null) aq.put("moonrise", lt);
+                    else if (t == 56 && lt != null) aq.put("moonset", lt);
+                    // v7.1.15: capture every tile value so detail pages
+                    // show exactly the tile numbers (pressure/dew/
+                    // humidity/wind differed Apple vs Samsung tile)
+                    if (v instanceof Number) aq.put("idx_" + t,
+                            ((Number) v).doubleValue());
+                    if (lt != null) aq.put("idx_" + t + "_text", lt);
+                    String un = Util.asString(Util.get(ix, "unit"));
+                    if (un != null) aq.put("idx_" + t + "_unit", un);
+                    Object ex = Util.get(ix, "extra");
+                    if (ex instanceof Number) aq.put("idx_" + t + "_extra",
+                            ((Number) ex).doubleValue());
+                    Object lv = Util.get(ix, "level");
+                    if (lv instanceof Number) aq.put("idx_" + t + "_level",
+                            ((Number) lv).doubleValue());
+                    String ds = Util.asString(Util.get(ix, "description"));
+                    if (ds != null && !ds.isEmpty()) {
+                        aq.put("idx_" + t + "_desc", ds);
+                    }
+                }
+                // homepage daily precip per date (detail 15d aligns)
+                try {
+                    JSONObject dp = new JSONObject();
+                    List<Object> dObs = Util.asList(
+                            Util.get(weather, "dailyObservations"));
+                    java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
+                    if (dObs != null) for (Object obs : dObs) {
+                        if (obs == null) continue;
+                        long epoch = obsEpochMs(obs);
+                        if (epoch <= 0) continue;
+                        String date = java.time.Instant.ofEpochMilli(epoch)
+                                .atZone(zone).toLocalDate().toString();
+                        for (String cf : new String[]{"dayCondition", "nightCondition"}) {
+                            Object dc = Util.get(obs, cf);
+                            List<Object> di = dc == null ? null
+                                    : Util.asList(Util.get(dc, "indexList"));
+                            if (di != null) for (Object ix : di) {
+                                if (ix == null) continue;
+                                Object tp2 = Util.get(ix, "type");
+                                int t2 = tp2 instanceof Number
+                                        ? ((Number) tp2).intValue() : -1;
+                                Object v2 = Util.get(ix, "value");
+                                if ((t2 == 0 || t2 == 46)
+                                        && v2 instanceof Number && !dp.has(date)) {
+                                    dp.put(date, Math.round(
+                                            ((Number) v2).floatValue()));
+                                }
+                            }
+                        }
+                    }
+                    if (dp.length() > 0) aq.put("dailyPrecip", dp);
+                    Util.log("samsung tiles captured " + aq.toString());
+                } catch (Throwable ignored) {}
+                if (aq.length() > 0) {
+                    java.io.File af = new java.io.File(ctx.getFilesDir(),
+                            "samsung_aqi.json");
+                    try (java.io.FileOutputStream o =
+                            new java.io.FileOutputStream(af)) {
+                        o.write(aq.toString().getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Throwable ignored) {}
+            JSONObject root = new JSONObject();
+            root.put("capturedAtMs", System.currentTimeMillis());
+            root.put("city", city == null ? "" : city);
+            root.put("provider", Util.asString(Util.get(weather, "providerName")));
+            root.put("alerts", arr);
+            String payload = root.toString();
+            String hash = arr.toString();
+            if (hash.equals(lastAlertsHash)) return;
+            lastAlertsHash = hash;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "samsung_alerts.json");
+            java.io.File tmp = new java.io.File(ctx.getFilesDir(), "samsung_alerts.json.tmp");
+            java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+            out.write(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.close();
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
+            Intent push = new Intent("com.dada.appleweather.SAMSUNG_ALERTS");
+            push.setComponent(new android.content.ComponentName(
+                    Util.PKG_MODULE, Util.PKG_MODULE + ".SnapshotReceiver"));
+            push.putExtra("payload", payload);
+            push.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            ctx.sendBroadcast(push);
+            Util.log("samsung alerts captured count=" + arr.length() + " city=" + city
+                    + (arr.length() > 0 ? " first=" + arr.optJSONObject(0).optString("eventDescription") : ""));
+            fetchAlertFull(ctx, city);
+        } catch (Throwable t) {
+            Util.log("samsung alerts capture failed: " + t);
+        }
+    }
+
+    // v7.1.7 (user): alert detail must show full official data
+    // (title/publisher/time/full text/defense guide), not just the
+    // short eventDescription Samsung entity carries. Full text is
+    // fetched from QWeather severe-weather page (source: 国家预警
+    // 信息发布中心) for the current county and cached locally.
+    private static volatile long lastAlertFullFetchMs = 0;
+
+    private static void fetchAlertFull(final Context ctx, final String city) {
+        long now = System.currentTimeMillis();
+        if (now - lastAlertFullFetchMs < 30L * 60L * 1000L) return;
+        lastAlertFullFetchMs = now;
+        // County-code mapping for alert full text is not bundled;
+        // add your own mapping here. Without it, alert summary still shows.
+        final String url = null; // TODO: map city -> county alert page
+        if (url == null) return;
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                String html = new String(c.getInputStream().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                // html -> text lines
+                String text = html.replaceAll("(?is)<script.*?</script>", " ")
+                        .replaceAll("(?is)<style.*?</style>", " ")
+                        .replaceAll("(?i)</(h3|h4|p|li|div)>", "\n")
+                        .replaceAll("<[^>]+>", " ")
+                        .replace("&nbsp;", " ").replace("&amp;", "&");
+                String[] lines = text.split("\n");
+                JSONArray sections = new JSONArray();
+                JSONObject curSec = null;
+                StringBuilder body = new StringBuilder();
+                for (String raw : lines) {
+                    String line = raw.replaceAll("\\s+", " ").trim();
+                    if (line.isEmpty()) continue;
+                    boolean isTitle = line.contains("气象台")
+                            && line.contains("预警")
+                            && !line.contains("发布信号")
+                            && line.length() < 60
+                            && (line.contains("发布") || line.contains("更新")
+                                    || line.contains("继续"));
+                    if (isTitle) {
+                        if (curSec != null) {
+                            curSec.put("body", body.toString().trim());
+                            sections.put(curSec);
+                        }
+                        curSec = new JSONObject();
+                        curSec.put("title", line);
+                        body = new StringBuilder();
+                    } else if (curSec != null) {
+                        if (line.startsWith("附近预警")
+                                || line.startsWith("查看完整")) break;
+                        body.append(line).append("\n");
+                    }
+                }
+                if (curSec != null) {
+                    curSec.put("body", body.toString().trim());
+                    sections.put(curSec);
+                }
+                if (sections.length() == 0) {
+                    Util.log("samsung alert full parse empty");
+                    return;
+                }
+                JSONObject root = new JSONObject();
+                root.put("fetchedAtMs", System.currentTimeMillis());
+                root.put("city", city);
+                root.put("source", "国家预警信息发布中心");
+                root.put("sections", sections);
+                java.io.File f = new java.io.File(ctx.getFilesDir(),
+                        "samsung_alerts_full.json");
+                java.io.File tmp = new java.io.File(ctx.getFilesDir(),
+                        "samsung_alerts_full.json.tmp");
+                try (java.io.FileOutputStream out =
+                        new java.io.FileOutputStream(tmp)) {
+                    out.write(root.toString().getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+                if (f.exists()) f.delete();
+                tmp.renameTo(f);
+                Util.log("samsung alert full fetched sections="
+                        + sections.length());
+            } catch (Throwable t) {
+                Util.log("samsung alert full fetch failed: " + t);
+            }
+        }).start();
+    }
+
+    // v7.1.15 Open-Meteo supplement (free, no key): Apple daily is
+    // only 8 days, hourly lacks pressure/dew/visibility, saved cities
+    // were clones, yesterday was -13/-31 native garbage. OM fills:
+    // 16d daily, hourly pressure/dew/visibility, yesterday, saved
+    // cities. Cached 1h per rounded coords in daemonapp filesDir.
+    private static final java.util.Map<String, Long> omFetchAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String omKey(double lat, double lon) {
+        return String.format(java.util.Locale.US, "om_%.2f_%.2f.json", lat, lon);
+    }
+
+    private static JSONObject readOm(Context ctx, double lat, double lon) {
+        if (Double.isNaN(lat) || Double.isNaN(lon)) return null;
+        ensureOm(ctx, lat, lon);
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(), omKey(lat, lon));
+            if (!f.exists() || f.length() == 0) return null;
+            return new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable t) { return null; }
+    }
+
+    private static void ensureOm(final Context ctx, final double lat,
+                                 final double lon) {
+        if (Double.isNaN(lat) || Double.isNaN(lon) || (lat == 0 && lon == 0)) return;
+        final String key = omKey(lat, lon);
+        java.io.File f = new java.io.File(ctx.getFilesDir(), key);
+        long now = System.currentTimeMillis();
+        if (f.exists() && now - f.lastModified() < 60L * 60L * 1000L) return;
+        Long last = omFetchAt.get(key);
+        if (last != null && now - last < 10L * 60L * 1000L) return;
+        omFetchAt.put(key, now);
+        new Thread(() -> {
+            try {
+                String url = "https://api.open-meteo.com/v1/forecast?latitude="
+                        + lat + "&longitude=" + lon
+                        + "&hourly=temperature_2m,apparent_temperature,"
+                        + "relative_humidity_2m,dew_point_2m,"
+                        + "precipitation_probability,pressure_msl,visibility,"
+                        + "wind_speed_10m,wind_gusts_10m,uv_index"
+                        + "&daily=temperature_2m_max,temperature_2m_min,"
+                        + "precipitation_probability_max,uv_index_max,sunrise,sunset"
+                        + "&past_days=1&forecast_days=16&timezone=Asia%2FShanghai";
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                String text = new String(c.getInputStream().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                new JSONObject(text); // validate
+                java.io.File tmp = new java.io.File(ctx.getFilesDir(), key + ".tmp");
+                try (java.io.FileOutputStream o = new java.io.FileOutputStream(tmp)) {
+                    o.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                java.io.File dst = new java.io.File(ctx.getFilesDir(), key);
+                if (dst.exists()) dst.delete();
+                tmp.renameTo(dst);
+                Util.log("samsung om fetched " + key + " bytes=" + text.length());
+            } catch (Throwable t) {
+                Util.log("samsung om fetch failed " + key + ": " + t);
+            }
+        }).start();
+    }
+
+    // OM daily entry for date -> {maxC,minC,precipProb,uv} or null
+    private static JSONObject omDaily(JSONObject om, String date) {
+        try {
+            JSONObject d = om == null ? null : om.optJSONObject("daily");
+            JSONArray times = d == null ? null : d.optJSONArray("time");
+            if (times == null) return null;
+            for (int i = 0; i < times.length(); i++) {
+                if (!date.equals(times.optString(i))) continue;
+                JSONObject o = new JSONObject();
+                o.put("time", date);
+                o.put("maxC", d.optJSONArray("temperature_2m_max").optDouble(i));
+                o.put("minC", d.optJSONArray("temperature_2m_min").optDouble(i));
+                JSONArray pp = d.optJSONArray("precipitation_probability_max");
+                if (pp != null && !pp.isNull(i)) o.put("precipProb", pp.optDouble(i));
+                JSONArray uv = d.optJSONArray("uv_index_max");
+                if (uv != null && !uv.isNull(i)) o.put("uv", uv.optDouble(i));
+                return o;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    // OM hourly arrays -> list of {epochMs, tempC, feelsC, humidity,
+    // dewC, precipProb, pressureHpa, visibilityKm, windKmh, gustKmh, uv}
+    private static List<JSONObject> omHourly(JSONObject om) {
+        List<JSONObject> out = new ArrayList<>();
+        try {
+            JSONObject h = om == null ? null : om.optJSONObject("hourly");
+            JSONArray times = h == null ? null : h.optJSONArray("time");
+            if (times == null) return out;
+            String[][] map = {
+                {"temperature_2m", "tempC"}, {"apparent_temperature", "feelsC"},
+                {"relative_humidity_2m", "humidity"}, {"dew_point_2m", "dewC"},
+                {"precipitation_probability", "precipProb"},
+                {"pressure_msl", "pressureHpa"}, {"wind_speed_10m", "windKmh"},
+                {"wind_gusts_10m", "windGustKmh"}, {"uv_index", "uv"}};
+            for (int i = 0; i < times.length(); i++) {
+                JSONObject o = new JSONObject();
+                String t = times.optString(i); // yyyy-MM-ddTHH:mm Shanghai
+                o.put("time", t);
+                long epoch = java.time.LocalDateTime.parse(t)
+                        .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                        .toInstant().toEpochMilli();
+                o.put("epochMs", epoch);
+                for (String[] m : map) {
+                    JSONArray a = h.optJSONArray(m[0]);
+                    if (a != null && !a.isNull(i)) o.put(m[1], a.optDouble(i));
+                }
+                JSONArray vis = h.optJSONArray("visibility");
+                if (vis != null && !vis.isNull(i)) {
+                    o.put("visibilityKm", vis.optDouble(i) / 1000.0);
+                }
+                out.add(o);
+            }
+        } catch (Throwable t) { Util.log("samsung om hourly parse failed: " + t); }
+        return out;
+    }
+
+    private static void setPrecipIndex(Object condition, double prob) {
+        List<Object> idxs = condition == null ? null
+                : Util.asList(Util.get(condition, "indexList"));
+        if (idxs == null) return;
+        for (Object ix : idxs) {
+            if (ix == null) continue;
+            Object tp = Util.get(ix, "type");
+            int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+            if (t == 0 || t == 46) {
+                Util.set(ix, "value", (float) Math.round(prob));
+            }
+        }
+    }
+
+    // v7.1.15 saved city: real OM data, not cloned current-city rows
+    private static void injectSavedCity(Context ctx, Object weather,
+                                        String city, double lat, double lon) {
+        try {
+            if (Double.isNaN(lat) || Double.isNaN(lon) || (lat == 0 && lon == 0)) {
+                Util.log("samsung saved city no coords city=" + city);
+                return;
+            }
+            JSONObject om = readOm(ctx, lat, lon);
+            if (om == null) {
+                Util.log("samsung saved city om pending city=" + city);
+                return;
+            }
+            java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
+            String today = java.time.LocalDate.now(zone).toString();
+            String yday = java.time.LocalDate.now(zone).minusDays(1).toString();
+            List<JSONObject> hours = omHourly(om);
+            long now = System.currentTimeMillis();
+            JSONObject nearest = null; long bestDiff = Long.MAX_VALUE;
+            for (JSONObject o : hours) {
+                long diff = Math.abs(o.optLong("epochMs") - now);
+                if (diff < bestDiff) { bestDiff = diff; nearest = o; }
+            }
+            Object curObs = Util.get(weather, "currentObservation");
+            Object cond = curObs == null ? null : Util.get(curObs, "condition");
+            JSONObject d0 = omDaily(om, today);
+            JSONObject dy = omDaily(om, yday);
+            if (cond != null && nearest != null) {
+                Util.set(cond, "temp", (float) nearest.optDouble("tempC"));
+                if (nearest.has("feelsC")) {
+                    Util.set(cond, "feelsLikeTemp", (float) nearest.optDouble("feelsC"));
+                }
+                if (d0 != null) {
+                    Util.set(cond, "maxTemp", (float) d0.optDouble("maxC"));
+                    Util.set(cond, "minTemp", (float) d0.optDouble("minC"));
+                }
+                if (dy != null) {
+                    Util.set(cond, "yesterdayMaxTemp", (float) dy.optDouble("maxC"));
+                    Util.set(cond, "yesterdayMinTemp", (float) dy.optDouble("minC"));
+                }
+            }
+            int hHit = 0;
+            List<Object> hObs = Util.asList(Util.get(weather, "hourlyObservations"));
+            if (hObs != null) for (Object obs : hObs) {
+                if (obs == null) continue;
+                long epoch = obsEpochMs(obs);
+                if (epoch <= 0) continue;
+                JSONObject best = null; long bd = Long.MAX_VALUE;
+                for (JSONObject o : hours) {
+                    long diff = Math.abs(o.optLong("epochMs") - epoch);
+                    if (diff < bd) { bd = diff; best = o; }
+                }
+                if (best == null || bd > 45L * 60L * 1000L) continue;
+                Object c = Util.get(obs, "condition");
+                if (c == null) continue;
+                Util.set(c, "temp", (float) best.optDouble("tempC"));
+                if (best.has("feelsC")) {
+                    Util.set(c, "feelsLikeTemp", (float) best.optDouble("feelsC"));
+                }
+                if (best.has("precipProb")) setPrecipIndex(c, best.optDouble("precipProb"));
+                hHit++;
+            }
+            int dHit = 0;
+            List<Object> dObs = Util.asList(Util.get(weather, "dailyObservations"));
+            if (dObs != null) for (Object obs : dObs) {
+                if (obs == null) continue;
+                long epoch = obsEpochMs(obs);
+                if (epoch <= 0) continue;
+                String date = java.time.Instant.ofEpochMilli(epoch)
+                        .atZone(zone).toLocalDate().toString();
+                JSONObject m = omDaily(om, date);
+                if (m == null) continue;
+                Object day = Util.get(obs, "dayCondition");
+                Object night = Util.get(obs, "nightCondition");
+                float max = (float) m.optDouble("maxC");
+                float min = (float) m.optDouble("minC");
+                if (day != null) {
+                    Util.set(day, "maxTemp", max); Util.set(day, "temp", max);
+                    Util.set(day, "minTemp", min);
+                    if (m.has("precipProb")) setPrecipIndex(day, m.optDouble("precipProb"));
+                }
+                if (night != null) {
+                    Util.set(night, "minTemp", min); Util.set(night, "temp", min);
+                    Util.set(night, "maxTemp", max);
+                    if (m.has("precipProb")) setPrecipIndex(night, m.optDouble("precipProb"));
+                }
+                dHit++;
+            }
+            Util.log("samsung saved city om injected city=" + city
+                    + " lat=" + lat + " lon=" + lon
+                    + " tempC=" + (nearest == null ? -999 : nearest.optDouble("tempC"))
+                    + " hourlyHit=" + hHit + " dailyHit=" + dHit);
+        } catch (Throwable t) {
+            Util.log("samsung saved city inject failed city=" + city + ": " + t);
+        }
+    }
+
+    private static void logSample(Object weather, Object condition, String city,
+                                  double lat, double lon, JSONObject cur, long age) {
+        StringBuilder sb = new StringBuilder("samsung sample city=").append(city)
+                .append(" lat=").append(lat).append(" lon=").append(lon)
+                .append(" provider=").append(Util.asString(Util.get(weather, "providerName")));
+        if (condition != null) {
+            sb.append(" origTemp=").append(Util.get(condition, "temp"))
+              .append(" origFeels=").append(Util.get(condition, "feelsLikeTemp"))
+              .append(" origMax=").append(Util.get(condition, "maxTemp"))
+              .append(" origMin=").append(Util.get(condition, "minTemp"))
+              .append(" origIconNum=").append(Util.get(condition, "iconNum"))
+              .append(" origExternalCode=").append(Util.get(condition, "externalCode"))
+              .append(" origInternalCode=").append(Util.get(condition, "internalCode"))
+              .append(" origWeatherText=").append(Util.asString(Util.get(condition, "weatherText")));
+            List<Object> indexes = Util.asList(Util.get(condition, "indexList"));
+            if (indexes != null) {
+                sb.append(" indexes=[");
+                for (Object idx : indexes) {
+                    if (idx == null) continue;
+                    sb.append(Util.get(idx, "type")).append(':')
+                      .append(Util.get(idx, "value")).append('/')
+                      .append(Util.asString(Util.get(idx, "levelText"))).append(' ');
+                }
+                sb.append(']');
+            }
+        }
+        List<Object> alerts = Util.asList(Util.get(weather, "alerts"));
+        sb.append(" origAlerts=").append(alerts == null ? -1 : alerts.size());
+        if (alerts != null && !alerts.isEmpty() && alerts.get(0) != null) {
+            Object a = alerts.get(0);
+            sb.append(" alert0 severityCode=").append(Util.get(a, "severityCode"))
+              .append(" expireTime=").append(Util.get(a, "expireTime"))
+              .append(" event=").append(Util.asString(Util.get(a, "eventDescription")));
+        }
+        sb.append(" appleTempC=").append(cur.optDouble("tempC"))
+          .append(" appleIcon=").append(cur.optString("icon"))
+          .append(" snapshotAgeMin=").append(age / 60000);
+        Util.log(sb.toString());
+    }
+
+}

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.dada.appleweather"
+    android:versionCode="725"
+    android:versionName="7.1.15">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <application
+        android:label="三星天气"
+        android:icon="@drawable/ic_launcher"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:allowBackup="false">
+        <meta-data android:name="xposedmodule" android:value="true"/>
+        <meta-data android:name="xposeddescription" android:value="苹果源数据注入三星自带天气UI，零配置全自动"/>
+        <meta-data android:name="xposedminversion" android:value="93"/>
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope"/>
+        <receiver android:name=".SnapshotReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.dada.appleweather.SNAPSHOT"/>
+                <action android:name="com.dada.appleweather.SAMSUNG_ALERTS"/>
+            </intent-filter>
+        </receiver>
+        <provider
+            android:name=".BridgeProvider"
+            android:authorities="com.dada.appleweather.bridge"
+            android:exported="true"
+            android:grantUriPermissions="false"/>
+    </application>
+</manifest>
