@@ -35,10 +35,24 @@ final class SamsungHook {
     private static volatile String lastAlertsHash = "";
     private static volatile int footerDescResId = 0;
     private static volatile long lastRefreshReqMs = 0;
+    // v7.1.19 pull-refresh footer fix: manual pull must (a) always wake
+    // Hello (no 60s age/throttle gate), (b) advance the 已更新 footer
+    // when the fresh snapshot lands, even though Samsung's own refresh
+    // already finished and will not rebind. Footer TextViews are
+    // captured on setText and rewritten in place on snapshot arrival.
+    private static final java.util.Set<android.widget.TextView> FOOTER_VIEWS =
+            Collections.newSetFromMap(
+                    new WeakHashMap<android.widget.TextView, Boolean>());
+    private static volatile long manualPullAtMs = 0;
+    private static volatile boolean footerUpdating = false;
 
     private static void requestRefresh(Context ctx) {
+        requestRefresh(ctx, false);
+    }
+
+    private static void requestRefresh(Context ctx, boolean force) {
         long now = System.currentTimeMillis();
-        if (now - lastRefreshReqMs < 60_000L) return;
+        if (!force && now - lastRefreshReqMs < 60_000L) return;
         lastRefreshReqMs = now;
         try {
             java.io.File f = new java.io.File(ctx.getFilesDir(),
@@ -75,6 +89,8 @@ final class SamsungHook {
         installWebHook();
         installLabelHook();
         installLocationsHook(cl);
+        installManualRefreshHook(cl);
+        installFooterViewHook();
         // v7.0 (user 2026-12-24): all custom UI removed, Samsung native UI restored.
         // No redirect hook: system weather opens Samsung UI; only Apple-source
         // data injection (Weather/detail/H5) remains.
@@ -319,6 +335,11 @@ final class SamsungHook {
                                 out = out.replace("(", "").replace(")", "")
                                         .replace("（", "").replace("）", "");
                             }
+                            // v7.1.18 AQI tile "优(35)" parens (self-check
+                            // 2026-12-24 21:12): drop parens, keep value.
+                            out = out.replaceAll(
+                                    "(优|良|轻度污染|中度污染|重度污染|严重污染)"
+                                    + "[（(](\\d+)[）)]", "$1 $2");
                             if (!out.equals(s)) param.args[0] = out;
                         }
                     } catch (Throwable ignored) {}
@@ -1290,8 +1311,8 @@ final class SamsungHook {
                 }
             }
             String city = lastCurrentCity == null ? "" : lastCurrentCity.replace("'", "");
-            double snapLat = snap == null ? Double.NaN : snap.optDouble("lat", Double.NaN);
-            double snapLon = snap == null ? Double.NaN : snap.optDouble("lon", Double.NaN);
+            double snapLat = snap == null ? 0 : snap.optDouble("lat", 0);
+            double snapLon = snap == null ? 0 : snap.optDouble("lon", 0);
             // v1.8: H5 uses ℃ (U+2103) single glyph, not °C; v1.7 regex
             // never matched (log 2026-12-24: js injected x4, DOM unchanged).
             // Rewrite: main temp = largest-font pure-number/℃ element,
@@ -1451,6 +1472,8 @@ final class SamsungHook {
                         JSONObject snap = ForecastConvert.convert(text);
                         if (snap != null) {
                             bridgedCache = snap;
+                            updateFooterViews(
+                                    snap.optLong("updatedAtMs", 0));
                             Util.log("samsung bridge observer updated cache ageMin="
                                     + ((System.currentTimeMillis()
                                             - snap.optLong("updatedAtMs", 0)) / 60000));
@@ -1650,6 +1673,21 @@ final class SamsungHook {
                 if (d0 != null) {
                     if (d0.has("maxC")) Util.set(condition, "maxTemp", (float) d0.optDouble("maxC"));
                     if (d0.has("minC")) Util.set(condition, "minTemp", (float) d0.optDouble("minC"));
+                    // v7.1.18 narrative temp-diff must match Apple
+                    // high/low above (self-check 2026-12-24 21:12:
+                    // narrative said 10C, high -8 / low -15 = 7C).
+                    // Rewrite only the diff number, keep the rest.
+                    if (d0.has("maxC") && d0.has("minC")) {
+                        String nar = Util.asString(
+                                Util.get(condition, "narrative"));
+                        if (nar != null && nar.contains("昼夜温差")) {
+                            int diff = (int) Math.round(d0.optDouble("maxC"))
+                                    - (int) Math.round(d0.optDouble("minC"));
+                            Util.set(condition, "narrative", nar.replaceAll(
+                                    "昼夜温差\\s*-?\\d+(\\.\\d+)?",
+                                    "昼夜温差" + diff));
+                        }
+                    }
                 }
             }
         }
@@ -1823,9 +1861,18 @@ final class SamsungHook {
                                     cat == 1 ? "优" : cat == 2 ? "良"
                                     : cat == 3 ? "轻度污染" : "污染");
                             String ds = Util.asString(Util.get(ix, "description"));
-                            if (ds != null && ds.contains("微克")) {
-                                Util.set(ix, "description",
-                                        ds.replace("(", "").replace(")", ""));
+                            if (ds != null && (ds.contains("微克")
+                                    || ds.matches(".*[（(]\\d+[）)].*"))) {
+                                Util.set(ix, "description", ds
+                                        .replace("(", " ").replace(")", "")
+                                        .replace("（", " ").replace("）", ""));
+                            }
+                            // v7.1.18: levelText may carry "(35)" too
+                            String lt2 = Util.asString(Util.get(ix, "levelText"));
+                            if (lt2 != null && lt2.matches(".*[（(]\\d+[）)].*")) {
+                                Util.set(ix, "levelText", lt2
+                                        .replace("(", " ").replace(")", "")
+                                        .replace("（", " ").replace("）", ""));
                             }
                         }
                     }
@@ -2137,10 +2184,12 @@ final class SamsungHook {
         long now = System.currentTimeMillis();
         if (now - lastAlertFullFetchMs < 30L * 60L * 1000L) return;
         lastAlertFullFetchMs = now;
-        // TODO: map current city -> county alert page URL
-        // (e.g. https://www.qweather.com/severe-weather/<county>.html)
-        final String url = null;
-        if (url == null) return;
+        final String url;
+        if (city != null && (city.contains("上湖") || city.contains("巴里坤"))) {
+            url = "https://www.qweather.com/severe-weather/barkol-101131203.html";
+        } else {
+            return;
+        }
         new Thread(() -> {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
@@ -2394,8 +2443,8 @@ final class SamsungHook {
                                         String city, double lat, double lon) {
         try {
             // cloned rows may carry current-city coords; known cities win
-            // TODO: cloned saved-city rows may carry current-city
-            // coords; add known-city coord overrides here if needed.
+            if (city != null && city.contains("哈密")) { lat = 42.83; lon = 93.52; }
+            else if (city != null && city.contains("鄂州")) { lat = 30.39; lon = 114.88; }
             if (Double.isNaN(lat) || Double.isNaN(lon) || (lat == 0 && lon == 0)) {
                 Util.log("samsung saved city no coords city=" + city);
                 return;
@@ -2574,4 +2623,241 @@ final class SamsungHook {
         Util.log(sb.toString());
     }
 
+
+    // v7.1.19: manual pull entry points. LocationsStartRefreshImpl is
+    // the locations-page pull; StartManualRefreshImpl is the domain
+    // manual refresh (main page pull). Either one = user pulled:
+    // force-wake Hello immediately, bypassing age/throttle gates.
+    private static void onManualPull(String why) {
+        long now = System.currentTimeMillis();
+        if (now - manualPullAtMs < 3_000L) return;
+        manualPullAtMs = now;
+        Context ctx = Util.currentContext();
+        Util.log("samsung manual pull why=" + why + " force refresh");
+        if (ctx != null) {
+            requestRefresh(ctx, true);
+            // Poll for the fresh snapshot landing (bridge observer
+            // MOVED_TO proved unreliable on device), then rewrite the
+            // footer in place. 40s cap, 2s interval, one thread/pull.
+            final Context fctx = ctx;
+            JSONObject base = readSnapshot(ctx);
+            final long baseAt = base == null ? 0
+                    : base.optLong("updatedAtMs", 0);
+            new Thread(() -> {
+                for (int i = 0; i < 20; i++) {
+                    try { Thread.sleep(2000); }
+                    catch (InterruptedException e) { return; }
+                    JSONObject snap = readSnapshot(fctx);
+                    long at = snap == null ? 0
+                            : snap.optLong("updatedAtMs", 0);
+                    if (at > baseAt) {
+                        Util.log("samsung pull snapshot landed fetchedAt="
+                                + at);
+                        updateFooterViews(at);
+                        return;
+                    }
+                }
+                Util.log("samsung pull snapshot poll timeout baseAt="
+                        + baseAt);
+            }, "appleweather-pull-poll").start();
+        }
+    }
+
+    private static void installManualRefreshHook(ClassLoader cl) {
+        String[][] targets = {
+            {"com.sec.android.daemonapp.feature.location.viewmodel.intent"
+                    + ".LocationsStartRefreshImpl", "startRefresh"},
+            {"com.samsung.android.weather.sync.usecase"
+                    + ".StartManualRefreshImpl", "invoke"},
+        };
+        for (String[] t : targets) {
+            try {
+                Class<?> c = Class.forName(t[0], false, cl);
+                final String why = t[0].substring(t[0].lastIndexOf('.') + 1);
+                XposedBridge.hookAllMethods(c, t[1], new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(
+                            MethodHookParam param) {
+                        try { onManualPull(why); }
+                        catch (Throwable ignored) {}
+                    }
+                });
+                Util.log("SamsungHook manual refresh hook " + why);
+            } catch (Throwable e) {
+                Util.log("SamsungHook manual refresh hook failed "
+                        + t[0] + ": " + e);
+            }
+        }
+        // Dynamic footer time: any rebind reads the freshest snapshot
+        // fetchedAt for the current location, not the DB-cached time
+        // captured when LocationsEntity was constructed.
+        try {
+            Class<?> le = Class.forName(
+                    "com.samsung.android.weather.domain.entity.locations"
+                            + ".LocationsLocationEntity", false, cl);
+            XposedBridge.hookAllMethods(le, "getUpdatedTime",
+                    new XC_MethodHook() {
+                @Override protected void afterHookedMethod(
+                        MethodHookParam param) {
+                    try {
+                        if (!Boolean.TRUE.equals(
+                                Util.get(param.thisObject,
+                                        "isCurrentLocation"))) return;
+                        JSONObject snap = freshSnapshot();
+                        if (snap == null) return;
+                        long fetchedAt = snap.optLong("updatedAtMs", 0);
+                        Object r = param.getResult();
+                        long orig = r instanceof java.time.Instant
+                                ? ((java.time.Instant) r).toEpochMilli() : 0;
+                        if (fetchedAt > orig) {
+                            param.setResult(java.time.Instant
+                                    .ofEpochMilli(fetchedAt));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            Util.log("SamsungHook dynamic updatedTime installed");
+        } catch (Throwable e) {
+            Util.log("SamsungHook dynamic updatedTime failed: " + e);
+        }
+        // Footer state string is cached in LocationsIndicatorUpdateState
+        // and bindUpdatedTime skips rebind when state equals prev, so a
+        // fresh snapshot alone never repaints 已更新. Rewrite the
+        // getter dynamically + force rebind + capture the TextView.
+        try {
+            Class<?> us = Class.forName(
+                    "com.sec.android.daemonapp.feature.location.state"
+                            + ".LocationsIndicatorUpdateState", false, cl);
+            XC_MethodHook rewrite = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(
+                        MethodHookParam param) {
+                    try {
+                        Object r = param.getResult();
+                        if (r instanceof String) {
+                            param.setResult(
+                                    rewriteUpdatedText((String) r));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedBridge.hookAllMethods(us, "getUpdateText", rewrite);
+            XposedBridge.hookAllMethods(us,
+                    "getUpdateTextDescription", rewrite);
+            Class<?> vh = Class.forName(
+                    "com.sec.android.daemonapp.feature.location.view.list"
+                            + ".indicator.LocationsIndicatorViewHolder",
+                    false, cl);
+            XposedBridge.hookAllMethods(vh, "bindUpdatedTime",
+                    new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(
+                        MethodHookParam param) {
+                    try {
+                        Util.set(param.thisObject, "prevUpdateState",
+                                null);
+                        Object binding = Util.get(param.thisObject,
+                                "binding");
+                        Object tv = binding == null ? null
+                                : Util.get(binding, "updateTime");
+                        if (tv instanceof android.widget.TextView) {
+                            synchronized (FOOTER_VIEWS) {
+                                FOOTER_VIEWS.add(
+                                        (android.widget.TextView) tv);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            Util.log("SamsungHook indicator footer hooks installed");
+        } catch (Throwable e) {
+            Util.log("SamsungHook indicator footer hooks failed: " + e);
+        }
+    }
+
+    private static void installFooterViewHook() {
+        try {
+            XposedBridge.hookAllMethods(android.widget.TextView.class,
+                    "setText", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(
+                        MethodHookParam param) {
+                    try {
+                        if (footerUpdating) return;
+                        if (param.args.length == 0
+                                || !(param.args[0] instanceof CharSequence)) {
+                            return;
+                        }
+                        String text = param.args[0].toString();
+                        if (!text.contains("已更新")) return;
+                        synchronized (FOOTER_VIEWS) {
+                            FOOTER_VIEWS.add(
+                                    (android.widget.TextView)
+                                            param.thisObject);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            Util.log("SamsungHook footer view capture installed");
+        } catch (Throwable e) {
+            Util.log("SamsungHook footer view capture failed: " + e);
+        }
+    }
+
+    private static String stampFor(long fetchedAt) {
+        java.time.ZonedDateTime z = java.time.Instant
+                .ofEpochMilli(fetchedAt)
+                .atZone(java.time.ZoneId.of("Asia/Shanghai"));
+        int h12 = z.getHour() % 12;
+        if (h12 == 0) h12 = 12;
+        return z.getMonthValue() + "/" + z.getDayOfMonth()
+                + " " + (z.getHour() < 12 ? "上午" : "下午")
+                + h12 + ":" + String.format("%02d", z.getMinute());
+    }
+
+    private static String rewriteUpdatedText(String text) {
+        if (text == null || !text.contains("已更新")) return text;
+        JSONObject snap = freshSnapshot();
+        if (snap == null) return text;
+        long at = snap.optLong("updatedAtMs", 0);
+        if (at <= 0) return text;
+        return text.replaceAll(
+                "(已更新\\s*)\\d{1,2}/\\d{1,2}\\s*"
+                        + "(上午|下午|凌晨|晚上)?\\s*"
+                        + "\\d{1,2}:\\d{2}",
+                "$1" + stampFor(at));
+    }
+
+    // Rewrite captured 已更新 footer(s) in place when a fresh snapshot
+    // arrives. Format mirrors Samsung zh: 已更新 M/d 上午h:mm.
+    private static void updateFooterViews(final long fetchedAt) {
+        if (fetchedAt <= 0) return;
+        final java.util.List<android.widget.TextView> views;
+        synchronized (FOOTER_VIEWS) {
+            views = new ArrayList<>(FOOTER_VIEWS);
+        }
+        if (views.isEmpty()) return;
+        final String stamp = stampFor(fetchedAt);
+        for (final android.widget.TextView v : views) {
+            try {
+                v.post(() -> {
+                    try {
+                        CharSequence cur = v.getText();
+                        if (cur == null
+                                || !cur.toString().contains("已更新")) {
+                            return;
+                        }
+                        String next = cur.toString().replaceAll(
+                                "(已更新\\s*)\\d{1,2}/\\d{1,2}\\s*"
+                                        + "(上午|下午|凌晨|晚上)?\\s*"
+                                        + "\\d{1,2}:\\d{2}",
+                                "$1" + stamp);
+                        if (!next.equals(cur.toString())) {
+                            footerUpdating = true;
+                            try { v.setText(next); }
+                            finally { footerUpdating = false; }
+                            Util.log("samsung footer text advanced to "
+                                    + stamp);
+                        }
+                    } catch (Throwable ignored) {}
+                });
+            } catch (Throwable ignored) {}
+        }
+    }
 }

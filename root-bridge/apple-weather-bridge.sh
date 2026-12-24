@@ -60,7 +60,7 @@ sync_now() {
     return 0
   fi
   ok=0
-  copy_to com.sec.android.daemonapp && ok=1
+  if copy_to com.sec.android.daemonapp; then ok=1; fi
   copy_to com.dada.appleweather
   if [ "$ok" = "1" ]; then
     LAST_SYNC_MTIME="$mtime"
@@ -200,20 +200,39 @@ fi
 # display). Heavy jobs (sync/alerts/stale check) run every 30 ticks=60s.
 # Stale>15min auto-wakes Hello, throttled to 10min.
 TRIGGER=/data/data/com.dada.appleweather/files/refresh_trigger
+TRIGGER2=/data/data/com.sec.android.daemonapp/files/refresh_trigger
 LAST_WAKE=0
+# v7.1.19: trigger files carry epoch-ms content; compare content, not
+# 1s-granularity mtime (two pulls in one second were missed), and
+# seed from BOTH trigger files so a daemon restart does not replay.
+# NOTE: toybox test/arithmetic is 32-bit: 13-digit epoch-ms overflows
+# ([ 1798130002319 -gt 0 ] is false). Strip to seconds before compare.
 LAST_TRIGGER=0
-[ -f "$TRIGGER" ] && LAST_TRIGGER=$(stat -c %Y "$TRIGGER" 2>/dev/null || echo 0)
+for tf in "$TRIGGER" "$TRIGGER2"; do
+  if [ -f "$tf" ]; then
+    v=$(cat "$tf" 2>/dev/null | tr -cd '0-9')
+    v=${v%???}
+    if [ -n "$v" ] && [ "$v" -gt "$LAST_TRIGGER" ]; then LAST_TRIGGER=$v; fi
+  fi
+done
 LAST_EXEMPT=$(date +%s)
 TICK=0
 while true; do
   sleep 2
   TICK=$((TICK+1))
-  if [ -f "$TRIGGER" ]; then
-    tmt=$(stat -c %Y "$TRIGGER" 2>/dev/null || echo 0)
+  tmt=0
+  for tf in "$TRIGGER" "$TRIGGER2"; do
+    if [ -f "$tf" ]; then
+      v=$(cat "$tf" 2>/dev/null | tr -cd '0-9')
+      v=${v%???}
+      if [ -n "$v" ] && [ "$v" -gt "$tmt" ]; then tmt=$v; fi
+    fi
+  done
+  if [ "$tmt" -gt 0 ]; then
     if [ "$tmt" -gt "$LAST_TRIGGER" ]; then
       LAST_TRIGGER=$tmt
       now=$(date +%s)
-      if [ $((now - LAST_WAKE)) -ge 20 ]; then
+      if [ $((now - LAST_WAKE)) -ge 5 ]; then
         LAST_WAKE=$now
         log "manual refresh trigger, waking hello"
         wake_hello
