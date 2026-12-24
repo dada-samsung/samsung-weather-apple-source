@@ -1177,7 +1177,12 @@ final class SamsungHook {
                 if (desc.isEmpty()) continue;
                 String key = a.optString("detailKey", "");
                 String link = a.optString("linkURL", "");
-                items.add(new String[]{desc, key, link});
+                // v7.1.23 (user: 预警为什么没有发布时间): carry
+                // publisher + issue time into the detail page
+                String pub = a.optString("publisher", "");
+                long iss = a.optLong("issueTime", 0L);
+                items.add(new String[]{desc, key, link, pub,
+                        iss > 0 ? fmtAlertTime(iss) : ""});
             }
         } catch (Throwable t) {
             Util.log("samsung alert detail read failed: " + t);
@@ -1217,6 +1222,8 @@ final class SamsungHook {
          .append(".card{background:#1c242c;border-radius:18px;padding:20px;")
          .append("margin-bottom:14px;border-left:5px solid #f5c518}")
          .append(".desc{font-size:19px;line-height:1.65}")
+         .append(".meta{color:#c7d3dc;font-size:15px;line-height:1.7;")
+         .append("margin-top:10px}")
          .append(".src{color:#8fa3b0;font-size:13px;margin-top:18px}")
          .append("</style></head><body>");
         h.append("<h1>天气预警</h1><div class='sub'>")
@@ -1235,7 +1242,16 @@ final class SamsungHook {
                 if (sec == null) continue;
                 String title = sec.optString("title", "");
                 if (!kw.isEmpty() && title.contains(kw)) {
-                    full.add(new String[]{title, sec.optString("body", "")});
+                    String body = sec.optString("body", "");
+                    String pub = sec.optString("publisher", "");
+                    if (pub.isEmpty()) pub = alertPublisher(title, body);
+                    String when = sec.optString("publishTime", "");
+                    if (when.isEmpty()) when = alertPublishTime(body);
+                    // meta line shows publish date; drop the raw
+                    // 发布日期 line from the body to avoid dup
+                    body = body.replaceAll(
+                            "(?m)^发布日期：[^\\n]*\\n?", "");
+                    full.add(new String[]{title, body, pub, when});
                 }
             }
         } catch (Throwable ignored) {}
@@ -1246,6 +1262,7 @@ final class SamsungHook {
             for (String[] sec : full) {
                 h.append("<div class='card'><div class='desc'><b>")
                  .append(esc(sec[0])).append("</b></div>")
+                 .append(alertMetaHtml(sec[2], sec[3]))
                  .append("<div style='font-size:16px;line-height:1.7;")
                  .append("margin-top:10px;white-space:pre-wrap'>")
                  .append(esc(sec[1])).append("</div></div>");
@@ -1258,6 +1275,9 @@ final class SamsungHook {
             fetchAlertFull(ctx, city);
             h.append("<div class='card'><div class='desc'>")
              .append(esc(clicked[0])).append("</div>")
+             .append(alertMetaHtml(
+                     clicked.length > 3 ? clicked[3] : "",
+                     clicked.length > 4 ? clicked[4] : ""))
              .append("<div style='font-size:16px;line-height:1.7;")
              .append("margin-top:10px;white-space:pre-wrap'>")
              .append(esc(alertGuide(kw, clicked[0]))).append("</div></div>");
@@ -1271,6 +1291,60 @@ final class SamsungHook {
         } catch (Throwable t) {
             return "about:blank";
         }
+    }
+
+    // v7.1.23: 发布单位 + 发布时间 line. Samsung entity carries
+    // issueTime=0 / no publisher (实测 2026-12-25), so the full
+    // text cache is the real source: title starts with the
+    // issuing 气象台, body first line is 发布日期：ISO. When
+    // neither has it (full text expired/withdrawn), say so
+    // plainly instead of inventing a time.
+    private static String alertMetaHtml(String pub, String when) {
+        String p = pub == null || pub.trim().isEmpty()
+                ? "源数据未提供" : pub.trim();
+        String w = when == null || when.trim().isEmpty()
+                ? "源数据未提供" : when.trim();
+        return "<div class='meta'>发布单位：" + esc(p)
+                + "<br>发布时间：" + esc(w) + "</div>";
+    }
+
+    private static String alertPublisher(String title, String body) {
+        for (String s : new String[]{title, body}) {
+            if (s == null) continue;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("([\\u4e00-\\u9fa5]{2,20}气象台)")
+                    .matcher(s);
+            if (m.find()) return m.group(1);
+        }
+        return "";
+    }
+
+    private static String alertPublishTime(String body) {
+        if (body == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("发布日期：(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})")
+                .matcher(body);
+        if (m.find()) return m.group(1) + "-" + m.group(2) + "-"
+                + m.group(3) + " " + m.group(4) + ":" + m.group(5);
+        m = java.util.regex.Pattern
+                .compile("(\\d{4})年(\\d{1,2})月(\\d{1,2})日(\\d{1,2})时(\\d{1,2})分")
+                .matcher(body);
+        if (m.find()) return String.format(java.util.Locale.US,
+                "%s-%02d-%02d %02d:%02d", m.group(1),
+                Integer.parseInt(m.group(2)),
+                Integer.parseInt(m.group(3)),
+                Integer.parseInt(m.group(4)),
+                Integer.parseInt(m.group(5)));
+        return "";
+    }
+
+    private static String fmtAlertTime(long ms) {
+        try {
+            return java.time.Instant.ofEpochMilli(ms)
+                    .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                    .format(java.time.format.DateTimeFormatter
+                            .ofPattern("yyyy-MM-dd HH:mm"));
+        } catch (Throwable t) { return ""; }
     }
 
     // standard official 说明/防御指南 by alert type (fallback
@@ -2058,6 +2132,20 @@ final class SamsungHook {
                 }
                 if (issMs > 1_000_000_000L && issMs < 1_000_000_000_000L) issMs *= 1000L;
                 o.put("issueTime", issMs);
+                // v7.1.23: publisher under whatever name the
+                // entity uses (none seen yet; full-text cache
+                // is the fallback source)
+                for (String pf : new String[]{"publisher",
+                        "senderName", "sourceName",
+                        "issuingAuthority", "authorityName",
+                        "officeName", "issuer"}) {
+                    String pv = Util.asString(Util.get(a, pf));
+                    if (pv != null && !pv.trim().isEmpty()
+                            && !"null".equals(pv.trim())) {
+                        o.put("publisher", pv.trim());
+                        break;
+                    }
+                }
                 arr.put(o);
             }
             // v7.1.14 capture Samsung native AQI/PM/moon for detail pages
@@ -2255,6 +2343,11 @@ final class SamsungHook {
                     if (isTitle) {
                         if (curSec != null) {
                             curSec.put("body", body.toString().trim());
+                            curSec.put("publisher", alertPublisher(
+                                    curSec.optString("title"),
+                                    body.toString()));
+                            curSec.put("publishTime",
+                                    alertPublishTime(body.toString()));
                             if (seenSec.add(curSec.optString("title")
                                     + body.toString().trim()))
                                 sections.put(curSec);
@@ -2270,6 +2363,10 @@ final class SamsungHook {
                 }
                 if (curSec != null) {
                     curSec.put("body", body.toString().trim());
+                    curSec.put("publisher", alertPublisher(
+                            curSec.optString("title"), body.toString()));
+                    curSec.put("publishTime",
+                            alertPublishTime(body.toString()));
                     if (seenSec.add(curSec.optString("title")
                             + body.toString().trim()))
                         sections.put(curSec);
