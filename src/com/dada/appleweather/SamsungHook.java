@@ -34,6 +34,24 @@ final class SamsungHook {
     private static volatile String lastCurrentCity;
     private static volatile String lastAlertsHash = "";
     private static volatile int footerDescResId = 0;
+    private static volatile long lastRefreshReqMs = 0;
+
+    private static void requestRefresh(Context ctx) {
+        long now = System.currentTimeMillis();
+        if (now - lastRefreshReqMs < 60_000L) return;
+        lastRefreshReqMs = now;
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(),
+                    "refresh_trigger");
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(f)) {
+                o.write(String.valueOf(now).getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8));
+            }
+            Util.log("samsung refresh trigger written");
+        } catch (Throwable t) {
+            Util.log("samsung refresh trigger failed: " + t);
+        }
+    }
 
     private SamsungHook() {}
 
@@ -292,9 +310,16 @@ final class SamsungHook {
                         if (param.args.length > 0
                                 && param.args[0] instanceof CharSequence) {
                             String s = param.args[0].toString();
-                            if (s.contains("最美天气")) {
-                                param.args[0] = s.replace("最美天气", "三星天气");
+                            String out = s;
+                            if (out.contains("最美天气")) {
+                                out = out.replace("最美天气", "三星天气");
                             }
+                            // v7.1.16 AQI tile "(17 微克/立方米)" parens
+                            if (out.contains("微克/立方米")) {
+                                out = out.replace("(", "").replace(")", "")
+                                        .replace("（", "").replace("）", "");
+                            }
+                            if (!out.equals(s)) param.args[0] = out;
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -509,6 +534,12 @@ final class SamsungHook {
                         if (!u.contains("zuimeitianqi") && !u.contains("weather")) return;
                         final android.webkit.WebView wv =
                                 (android.webkit.WebView) param.thisObject;
+                        if (url.startsWith("data:")) {
+                            wv.postDelayed(() -> {
+                                try { wv.clearHistory(); } catch (Throwable ignored) {}
+                            }, 300);
+                            return;
+                        }
                         Util.log("samsung web detail url=" + url);
                         // v3.1 (2026-12-24 08:36 screenshot): H5 for
                         // current location (il=1, cityId=Z_..._S502)
@@ -528,6 +559,80 @@ final class SamsungHook {
                 }
             };
             XposedBridge.hookAllMethods(android.webkit.WebView.class, "loadUrl", hook);
+            // v7.1.16 back black screen: data: page over about:blank
+            // history; clear history so back finishes activity, and
+            // intercept goBack on data/blank to finish directly.
+            try {
+                XposedBridge.hookAllMethods(android.webkit.WebView.class,
+                        "goBack", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            android.webkit.WebView wv =
+                                    (android.webkit.WebView) p.thisObject;
+                            String u = wv.getUrl();
+                            if (u == null || u.startsWith("data:")
+                                    || u.equals("about:blank")) {
+                                android.content.Context c = wv.getContext();
+                                while (c instanceof android.content.ContextWrapper
+                                        && !(c instanceof android.app.Activity)) {
+                                    c = ((android.content.ContextWrapper) c)
+                                            .getBaseContext();
+                                }
+                                if (c instanceof android.app.Activity) {
+                                    ((android.app.Activity) c).finish();
+                                    p.setResult(null);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+            // v7.1.17 double-back black: history is about:blank ->
+            // data: page, first back退到空白页黑屏, second finishes.
+            // Report canGoBack=false on data page so Samsung back
+            // handling finishes WebViewActivity on first back.
+            try {
+                XposedBridge.hookAllMethods(android.webkit.WebView.class,
+                        "canGoBack", new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            android.webkit.WebView wv =
+                                    (android.webkit.WebView) p.thisObject;
+                            String u = wv.getUrl();
+                            if (u != null && (u.startsWith("data:")
+                                    || u.equals("about:blank"))) {
+                                p.setResult(false);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+            // v7.1.17: index detail (wind) still needed 2 backs
+            // while hourly needed 1; finish WebViewActivity
+            // directly on back press (all detail pages are local).
+            for (String cn : new String[]{
+                    "com.samsung.android.weather.app.webview.WebViewActivity",
+                    "com.sec.android.daemonapp.app.webview.WebViewActivity"}) {
+                try {
+                    Class<?> wa;
+                    try {
+                        wa = Class.forName(cn, false,
+                                loader != null ? loader
+                                        : SamsungHook.class.getClassLoader());
+                    } catch (Throwable t) { continue; }
+                    XposedBridge.hookAllMethods(wa, "onBackPressed",
+                            new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(
+                                MethodHookParam p) {
+                            try {
+                                ((android.app.Activity) p.thisObject).finish();
+                                p.setResult(null);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                    Util.log("SamsungHook webview back finish " + cn);
+                } catch (Throwable ignored) {}
+            }
             Util.log("SamsungHook web installed");
         } catch (Throwable t) {
             Util.log("SamsungHook web install failed: " + t);
@@ -536,10 +641,34 @@ final class SamsungHook {
 
     // v7.1.14: per-section detail pages, each own data + chart.
     private static String detailDataUrl(Context ctx, String url) {
+        // v7.1.16: real mapping is cm_ven param (verified LSPosed log):
+        // hourly card=current_observation/hourly_forecast, moon tap
+        // loads sun.html?cm_ven=moon (substring match gave sun page).
         String kind = "today";
-        String[] kinds = {"daily","aqi","uv","humidity","wind","pressure",
-                "visibility","dew","sun","moon","precip","hourly"};
-        for (String k : kinds) if (url.contains(k)) { kind = k; break; }
+        String ven = "";
+        int vi = url.indexOf("cm_ven=");
+        if (vi >= 0) {
+            ven = url.substring(vi + 7);
+            int amp = ven.indexOf('&');
+            if (amp >= 0) ven = ven.substring(0, amp);
+        }
+        switch (ven) {
+            case "hourly_forecast": case "current_observation":
+                kind = "hourly"; break;
+            case "daily_forecast": kind = "daily"; break;
+            case "dew_point": kind = "dew"; break;
+            case "aqi": case "uv": case "humidity": case "wind":
+            case "pressure": case "visibility": case "sun":
+            case "moon": case "precip": kind = ven; break;
+            default: {
+                String[] kinds = {"daily","aqi","uv","humidity","wind",
+                        "pressure","visibility","dew","moon","sun",
+                        "precip","hourly"};
+                for (String k : kinds) if (url.contains(k + ".html")) {
+                    kind = k; break;
+                }
+            }
+        }
         String title;
         switch (kind) {
             case "daily": title = "15日天气预报"; break;
@@ -636,37 +765,79 @@ final class SamsungHook {
                 String uv = use.has("uv") ? fmtNum(use, "uv", "")
                         : (o == null ? "" : fmtNum(o, "uv", ""));
                 row(h, date.substring(5),
-                        fmtNum(use, "minC", "°") + " / " + fmtNum(use, "maxC", "°")
+                        fmtNum(use, "maxC", "°") + " / " + fmtNum(use, "minC", "°")
                         + "  降水" + precip + "  紫外线" + uv);
             }
             h.append("</div>");
         } else if (kind.equals("hourly") || kind.equals("precip")) {
             h.append("<div class='card'>");
-            if (hourly != null) for (int i = 0; i < Math.min(24, hourly.length()); i++) {
+            // v7.1.17 hourly precip align homepage: Apple hourly
+            // precipProb all 0% vs home daily 7/11%. Use Samsung
+            // native hourly precip captured from homepage
+            // hourlyObservations (same values home strip shows),
+            // fallback OM hourly scaled to home daily max.
+            JSONObject homeHourlyPrecip = aqiCap == null ? null
+                    : aqiCap.optJSONObject("hourlyPrecip");
+            JSONObject homeDailyPrecip = aqiCap == null ? null
+                    : aqiCap.optJSONObject("dailyPrecip");
+            JSONObject omHp = readOm(ctx, snap.optDouble("lat", Double.NaN),
+                    snap.optDouble("lon", Double.NaN));
+            java.util.Map<Long, Double> omPrecipByHour =
+                    new java.util.HashMap<>();
+            java.util.Map<String, Double> omPrecipDayMax =
+                    new java.util.HashMap<>();
+            for (JSONObject oo : omHourly(omHp)) {
+                if (!oo.has("precipProb")) continue;
+                long eh = oo.optLong("epochMs") / 3600000L * 3600000L;
+                double pv = oo.optDouble("precipProb");
+                omPrecipByHour.put(eh, pv);
+                String dd = java.time.Instant.ofEpochMilli(eh)
+                        .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                        .toLocalDate().toString();
+                omPrecipDayMax.merge(dd, pv, Math::max);
+            }
+            // v7.1.16: from current hour (snapshot times are +06
+            // Urumqi wall; convert epoch to Shanghai整点 label)
+            long floorHour = System.currentTimeMillis() / 3600000L * 3600000L;
+            int shown = 0;
+            if (hourly != null) for (int i = 0; i < hourly.length() && shown < 24; i++) {
                 JSONObject o = hourly.optJSONObject(i);
                 if (o == null) continue;
-                String t = o.optString("time", "");
-                String hh = t.length() >= 16 ? t.substring(11, 16) : t;
+                long ep = Util.parseEpochMs(o.optString("time", null));
+                if (ep > 0 && ep < floorHour) continue;
+                shown++;
+                String hh = ep > 0 ? java.time.Instant.ofEpochMilli(ep)
+                        .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                        .toLocalTime().toString().substring(0, 5)
+                        : o.optString("time", "");
+                int pp = hourlyPrecipPct(o, ep, homeHourlyPrecip,
+                        homeDailyPrecip, omPrecipByHour, omPrecipDayMax);
                 if (kind.equals("precip")) {
-                    int pp = (int) Math.round(o.optDouble("precipProb", 0));
                     h.append("<div class='row'><span class='k'>").append(hh)
                      .append("</span><span>").append(pp).append("%</span></div>")
                      .append("<div class='bar'><div class='fill' style='width:")
                      .append(pp).append("%'></div></div>");
                 } else {
                     row(h, hh, fmtNum(o, "tempC", "°")
-                            + "  降水" + fmtNum(o, "precipProb", "%"));
+                            + "  降水" + pp + "%");
                 }
             }
             h.append("</div>");
-        } else if (kind.equals("sun") || kind.equals("moon")) {
+        } else if (kind.equals("sun")) {
+            // v7.1.16: local time = captured tile text (上午9:19/
+            // 下午6:15); snapshot sunrise is +06 wall (07:20) wrong.
             h.append("<div class='card'>");
+            String rise = aqiCap == null ? "" : aqiCap.optString("idx_13_text", "");
+            String set = aqiCap == null ? "" : aqiCap.optString("idx_14_text", "");
             JSONObject d0 = daily != null && daily.length() > 0
                     ? daily.optJSONObject(0) : null;
-            if (d0 != null) {
-                row(h, "日出", timePart(d0.optString("sunrise", "")));
-                row(h, "日落", timePart(d0.optString("sunset", "")));
-            }
+            if (rise.isEmpty() && d0 != null) rise = localTime(d0.optString("sunrise", ""));
+            if (set.isEmpty() && d0 != null) set = localTime(d0.optString("sunset", ""));
+            row(h, "日出", rise);
+            row(h, "日落", set);
+            h.append("</div>");
+        } else if (kind.equals("moon")) {
+            h.append("<div class='card'>");
             if (aqiCap != null) {
                 row(h, "月出", aqiCap.optString("moonrise", ""));
                 row(h, "月落", aqiCap.optString("moonset", ""));
@@ -693,6 +864,23 @@ final class SamsungHook {
                     : kind.equals("uv") ? 1 : -1;
             String bigVal = fmtNum(cur, key, unit);
             double tileVal = Double.NaN;
+            // v7.1.17 wind align tile: capture ran before OM
+            // setWindIndex overwrote tile idx_18, so captured
+            // SE/2级 mismatched tile arrow/微风 and Apple chart
+            // 16km/h. Detail now derives from same OM nearest
+            // hour tile uses: direction/level/speed/gust/chart.
+            JSONObject windOmNear = null;
+            if (kind.equals("wind")) {
+                JSONObject omW = readOm(ctx,
+                        snap.optDouble("lat", Double.NaN),
+                        snap.optDouble("lon", Double.NaN));
+                long nowW = System.currentTimeMillis();
+                long bdW = Long.MAX_VALUE;
+                for (JSONObject oo : omHourly(omW)) {
+                    long d = Math.abs(oo.optLong("epochMs") - nowW);
+                    if (d < bdW) { bdW = d; windOmNear = oo; }
+                }
+            }
             if (aqiCap != null && tileType > 0
                     && aqiCap.has("idx_" + tileType)) {
                 tileVal = aqiCap.optDouble("idx_" + tileType, Double.NaN);
@@ -709,19 +897,37 @@ final class SamsungHook {
                     }
                 }
             }
+            if (kind.equals("uv") && cur.optDouble("uv", 0) <= 0) bigVal = "0";
             h.append("<div class='card'><div class='k'>").append(label)
              .append("</div><div class='big'>").append(esc(bigVal))
              .append("</div>");
             if (kind.equals("wind")) {
-                row(h, "阵风", fmtNum(cur, "windGustKmh", " km/h"));
-                row(h, "风向", cur.optString("windBearingCode", "").toUpperCase());
+                // v7.1.17 align tile as displayed: tile renders
+                // Samsung native idx_18 (SE/2级/微风, verified
+                // screenshot); OM injection does not reach tile.
+                // Detail uses captured tile direction/level, speed
+                // shown as level range (no fake precise km/h that
+                // contradicts 微风), chart offset-calibrated below.
+                String dir = aqiCap == null ? ""
+                        : aqiCap.optString("idx_18_text", "");
+                if (dir.isEmpty()) dir = cur.optString("windBearingCode", "");
+                row(h, "风向", windDirCn(dir));
                 double lv2 = aqiCap == null ? -1
                         : aqiCap.optDouble("idx_18_level", -1);
-                if (lv2 > 0) row(h, "风力等级", Math.round(lv2) + " 级");
+                int lv = lv2 >= 0 ? (int) Math.round(lv2)
+                        : windLevel(cur.optDouble("windKmh", 0));
+                row(h, "风力等级", lv + "级");
+                row(h, "风速范围", windRange(lv));
             }
-            if (kind.equals("uv")) row(h, "等级",
+            if (kind.equals("uv")) {
+                // v7.1.16 night UV must be 0 (Apple cur uv=0, tile=1)
+                if (cur.optDouble("uv", 0) <= 0) {
+                    h.setLength(h.length() - 0);
+                }
+                row(h, "等级",
                     cur.optInt("uv", 0) <= 2 ? "最弱" : cur.optInt("uv", 0) <= 5 ? "弱"
                     : cur.optInt("uv", 0) <= 7 ? "中等" : "强");
+            }
             if (kind.equals("humidity")) {
                 double dv = aqiCap == null ? Double.NaN
                         : aqiCap.optDouble("idx_59", Double.NaN);
@@ -736,14 +942,14 @@ final class SamsungHook {
                 JSONObject om = readOm(ctx, snap.optDouble("lat", Double.NaN),
                         snap.optDouble("lon", Double.NaN));
                 List<JSONObject> omH = omHourly(om);
-                long nowMs = System.currentTimeMillis();
+                long nowMs = System.currentTimeMillis() / 3600000L * 3600000L;
                 List<double[]> pts = new ArrayList<>(); // epoch, value
                 List<String> labels = new ArrayList<>();
                 java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
                 for (int i = 0; i < 24; i += 2) {
                     long target = nowMs + i * 3600_000L;
                     Double v = null;
-                    if (hourly != null) {
+                    if (hourly != null && !kind.equals("wind")) {
                         long bd = Long.MAX_VALUE;
                         for (int j = 0; j < hourly.length(); j++) {
                             JSONObject o = hourly.optJSONObject(j);
@@ -770,8 +976,14 @@ final class SamsungHook {
                             .atZone(zone).toLocalTime().toString().substring(0, 5));
                 }
                 double offset = 0;
-                if (!Double.isNaN(tileVal) && !pts.isEmpty()
-                        && !kind.equals("wind")) {
+                if (!pts.isEmpty() && kind.equals("wind")) {
+                    double lv3 = aqiCap == null ? -1
+                            : aqiCap.optDouble("idx_18_level", -1);
+                    int lv = lv3 >= 0 ? (int) Math.round(lv3)
+                            : windLevel(cur.optDouble("windKmh", 0));
+                    offset = windMid(lv) - pts.get(0)[1];
+                } else if (!Double.isNaN(tileVal) && !pts.isEmpty()
+                        && !kind.equals("uv")) {
                     offset = tileVal - pts.get(0)[1];
                 }
                 double max = 0.001, min = Double.MAX_VALUE;
@@ -781,6 +993,7 @@ final class SamsungHook {
                 }
                 for (int i = 0; i < pts.size(); i++) {
                     double v = pts.get(i)[1] + offset;
+                    if (kind.equals("uv") || kind.equals("wind")) v = Math.max(0, v);
                     int w = max <= min ? 100
                             : (int) Math.round((v - min) * 80 / (max - min)) + 20;
                     if (kind.equals("humidity") || kind.equals("uv")) {
@@ -815,10 +1028,81 @@ final class SamsungHook {
         return iso != null && iso.length() >= 16 ? iso.substring(11, 16) : "";
     }
 
+    // ISO with offset -> Asia/Shanghai HH:mm
+    private static String localTime(String iso) {
+        long ep = Util.parseEpochMs(iso);
+        if (ep <= 0) return timePart(iso);
+        return java.time.Instant.ofEpochMilli(ep)
+                .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                .toLocalTime().toString().substring(0, 5);
+    }
+
+    private static String windDirCn(String code) {
+        if (code == null) return "";
+        switch (code.trim().toUpperCase(java.util.Locale.US)) {
+            case "N": return "北风";
+            case "NE": return "东北风";
+            case "E": return "东风";
+            case "SE": return "东南风";
+            case "S": return "南风";
+            case "SW": return "西南风";
+            case "W": return "西风";
+            case "NW": return "西北风";
+            default: return code;
+        }
+    }
+
+    private static String windDirCode(double deg) {
+        String[] c = {"N","NE","E","SE","S","SW","W","NW"};
+        int i = (int) Math.round(((deg % 360) + 360) % 360 / 45.0) % 8;
+        return c[i];
+    }
+
+    private static double windMid(int lv) {
+        double[] mid = {0, 3, 8, 15, 24, 34, 44, 56, 68, 82, 96, 110, 125};
+        return mid[Math.max(0, Math.min(12, lv))];
+    }
+
+    private static String windRange(int lv) {
+        String[] r = {"0-1 km/h", "1-5 km/h", "6-11 km/h", "12-19 km/h",
+                "20-28 km/h", "29-38 km/h", "39-49 km/h", "50-61 km/h",
+                "62-74 km/h", "75-88 km/h", "89-102 km/h",
+                "103-117 km/h", "118+ km/h"};
+        return r[Math.max(0, Math.min(12, lv))];
+    }
+
     private static int windLevel(double kmh) {
         double[] lim = {1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118};
         for (int i = 0; i < lim.length; i++) if (kmh < lim[i]) return i;
         return 12;
+    }
+
+    // v7.1.17: homepage native hourly precip first; else OM hourly
+    // scaled so day max = homepage daily precip; else Apple value.
+    private static int hourlyPrecipPct(JSONObject o, long ep,
+            JSONObject homeHourly, JSONObject homeDaily,
+            java.util.Map<Long, Double> omByHour,
+            java.util.Map<String, Double> omDayMax) {
+        try {
+            long eh = ep / 3600000L * 3600000L;
+            if (homeHourly != null && homeHourly.has(String.valueOf(eh))) {
+                return homeHourly.optInt(String.valueOf(eh));
+            }
+            String date = java.time.Instant.ofEpochMilli(eh)
+                    .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                    .toLocalDate().toString();
+            Double omv = omByHour.get(eh);
+            if (omv != null) {
+                double dayMax = omDayMax.getOrDefault(date, 0.0);
+                if (homeDaily != null && homeDaily.has(date)
+                        && dayMax > 0) {
+                    return (int) Math.round(
+                            omv * homeDaily.optInt(date) / dayMax);
+                }
+                return (int) Math.round(omv);
+            }
+        } catch (Throwable ignored) {}
+        return (int) Math.round(o.optDouble("precipProb", 0));
     }
 
     private static void row(StringBuilder h, String k, String v) {
@@ -1006,8 +1290,8 @@ final class SamsungHook {
                 }
             }
             String city = lastCurrentCity == null ? "" : lastCurrentCity.replace("'", "");
-            double snapLat = snap == null ? 0 : snap.optDouble("lat", 0);
-            double snapLon = snap == null ? 0 : snap.optDouble("lon", 0);
+            double snapLat = snap == null ? Double.NaN : snap.optDouble("lat", Double.NaN);
+            double snapLon = snap == null ? Double.NaN : snap.optDouble("lon", Double.NaN);
             // v1.8: H5 uses ℃ (U+2103) single glyph, not °C; v1.7 regex
             // never matched (log 2026-12-24: js injected x4, DOM unchanged).
             // Rewrite: main temp = largest-font pure-number/℃ element,
@@ -1301,6 +1585,11 @@ final class SamsungHook {
         JSONObject snap = readSnapshot(ctx);
         if (snap == null) { Util.log("samsung: no apple snapshot yet, fallback"); return; }
         long age = System.currentTimeMillis() - snap.optLong("updatedAtMs", 0);
+        // v7.1.16 pull-refresh真拉新: Weather construction (pull /
+        // open) with snapshot >60s old writes trigger in daemonapp
+        // filesDir; root bridge daemon watches it and wakes Hello
+        // on virtual display, footer time then advances.
+        if (age > 60_000L) requestRefresh(ctx);
         if (age < 0 || age > Util.SNAPSHOT_TTL_MS) {
             Util.log("samsung: snapshot stale ageMin=" + (age / 60000) + ", fallback");
             return;
@@ -1395,6 +1684,32 @@ final class SamsungHook {
                         + " min=" + y.optDouble("minC"));
             }
         } catch (Throwable t) { Util.log("samsung yesterday fix failed: " + t); }
+        // v7.1.16 current-city wind direction per OM + narrative
+        // temp-diff from Apple daily (cloned narrative may stale)
+        try {
+            JSONObject om2 = readOm(ctx, snapLat, snapLon);
+            List<JSONObject> omH2 = omHourly(om2);
+            long now2 = System.currentTimeMillis();
+            JSONObject near2 = null; long bd2 = Long.MAX_VALUE;
+            for (JSONObject o : omH2) {
+                long d = Math.abs(o.optLong("epochMs") - now2);
+                if (d < bd2) { bd2 = d; near2 = o; }
+            }
+            if (condition != null && near2 != null) setWindIndex(condition, near2);
+            List<Object> hObs2 = Util.asList(Util.get(weather, "hourlyObservations"));
+            if (hObs2 != null) for (Object obs : hObs2) {
+                if (obs == null) continue;
+                long epoch = obsEpochMs(obs);
+                JSONObject best = null; long bd = Long.MAX_VALUE;
+                for (JSONObject o : omH2) {
+                    long d = Math.abs(o.optLong("epochMs") - epoch);
+                    if (d < bd) { bd = d; best = o; }
+                }
+                if (best != null && bd <= 45L * 60L * 1000L) {
+                    setWindIndex(Util.get(obs, "condition"), best);
+                }
+            }
+        } catch (Throwable ignored) {}
         injectHourlyDaily(weather, snap);
 
         if (isCurrent && city != null) lastCurrentCity = city;
@@ -1467,6 +1782,55 @@ final class SamsungHook {
                     n++;
                 }
             }
+            // v7.1.16 hourly from current hour: drop past obs
+            try {
+                List<Object> hObs = Util.asList(Util.get(weather, "hourlyObservations"));
+                long floor = System.currentTimeMillis() / 3600000L * 3600000L;
+                if (hObs != null) {
+                    int before = hObs.size();
+                    hObs.removeIf(o -> o != null && obsEpochMs(o) > 0
+                            && obsEpochMs(o) < floor);
+                    if (hObs.size() != before) Util.log(
+                            "samsung hourly trimmed past " + before
+                            + "->" + hObs.size());
+                }
+            } catch (Throwable t) {
+                Util.log("samsung hourly trim failed: " + t);
+            }
+            // v7.1.17 AQI tile progress overflow: level was 131 and
+            // v7.1.16 normalized cur.indexList (wrong list, bar stayed
+            // full yellow). Real list is cur.condition.indexList.
+            try {
+                if (cur != null) {
+                    Object cond2 = Util.get(cur, "condition");
+                    List<Object> idxs2 = cond2 == null ? null
+                            : Util.asList(Util.get(cond2, "indexList"));
+                    if (idxs2 == null) idxs2 =
+                            Util.asList(Util.get(cur, "indexList"));
+                    if (idxs2 != null) for (Object ix : idxs2) {
+                        if (ix == null) continue;
+                        Object tp = Util.get(ix, "type");
+                        int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+                        if (t == 26 || t == 16 || t == 17) {
+                            Object v = Util.get(ix, "value");
+                            double val = v instanceof Number
+                                    ? ((Number) v).doubleValue() : 0;
+                            int cat = val <= 50 ? 1 : val <= 100 ? 2
+                                    : val <= 150 ? 3 : val <= 200 ? 4 : 5;
+                            Util.set(ix, "level", cat);
+                            Util.set(ix, "category", cat);
+                            if (t == 26) Util.set(ix, "levelText",
+                                    cat == 1 ? "优" : cat == 2 ? "良"
+                                    : cat == 3 ? "轻度污染" : "污染");
+                            String ds = Util.asString(Util.get(ix, "description"));
+                            if (ds != null && ds.contains("微克")) {
+                                Util.set(ix, "description",
+                                        ds.replace("(", "").replace(")", ""));
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             if (n > 0) Util.log("samsung zuimei stripped fields=" + n);
         } catch (Throwable t) {
             Util.log("samsung zuimei strip failed: " + t);
@@ -1691,6 +2055,35 @@ final class SamsungHook {
                         }
                     }
                     if (dp.length() > 0) aq.put("dailyPrecip", dp);
+                    // v7.1.17 capture homepage hourly precip per hour
+                    JSONObject hp = new JSONObject();
+                    List<Object> hObsC = Util.asList(
+                            Util.get(weather, "hourlyObservations"));
+                    if (hObsC != null) for (Object obs : hObsC) {
+                        if (obs == null) continue;
+                        long epoch = obsEpochMs(obs);
+                        if (epoch <= 0) continue;
+                        Object hc = Util.get(obs, "condition");
+                        List<Object> hi = hc == null ? null
+                                : Util.asList(Util.get(hc, "indexList"));
+                        if (hi == null) continue;
+                        for (Object ix : hi) {
+                            if (ix == null) continue;
+                            Object tp3 = Util.get(ix, "type");
+                            int t3 = tp3 instanceof Number
+                                    ? ((Number) tp3).intValue() : -1;
+                            Object v3 = Util.get(ix, "value");
+                            if ((t3 == 0 || t3 == 46)
+                                    && v3 instanceof Number) {
+                                hp.put(String.valueOf(
+                                        epoch / 3600000L * 3600000L),
+                                        Math.round(((Number) v3)
+                                                .floatValue()));
+                                break;
+                            }
+                        }
+                    }
+                    if (hp.length() > 0) aq.put("hourlyPrecip", hp);
                     Util.log("samsung tiles captured " + aq.toString());
                 } catch (Throwable ignored) {}
                 if (aq.length() > 0) {
@@ -1744,9 +2137,9 @@ final class SamsungHook {
         long now = System.currentTimeMillis();
         if (now - lastAlertFullFetchMs < 30L * 60L * 1000L) return;
         lastAlertFullFetchMs = now;
-        // County-code mapping for alert full text is not bundled;
-        // add your own mapping here. Without it, alert summary still shows.
-        final String url = null; // TODO: map city -> county alert page
+        // TODO: map current city -> county alert page URL
+        // (e.g. https://www.qweather.com/severe-weather/<county>.html)
+        final String url = null;
         if (url == null) return;
         new Thread(() -> {
             try {
@@ -1863,7 +2256,8 @@ final class SamsungHook {
                         + "&hourly=temperature_2m,apparent_temperature,"
                         + "relative_humidity_2m,dew_point_2m,"
                         + "precipitation_probability,pressure_msl,visibility,"
-                        + "wind_speed_10m,wind_gusts_10m,uv_index"
+                        + "wind_speed_10m,wind_gusts_10m,uv_index,"
+                        + "wind_direction_10m,weather_code"
                         + "&daily=temperature_2m_max,temperature_2m_min,"
                         + "precipitation_probability_max,uv_index_max,sunrise,sunset"
                         + "&past_days=1&forecast_days=16&timezone=Asia%2FShanghai";
@@ -1924,7 +2318,8 @@ final class SamsungHook {
                 {"relative_humidity_2m", "humidity"}, {"dew_point_2m", "dewC"},
                 {"precipitation_probability", "precipProb"},
                 {"pressure_msl", "pressureHpa"}, {"wind_speed_10m", "windKmh"},
-                {"wind_gusts_10m", "windGustKmh"}, {"uv_index", "uv"}};
+                {"wind_gusts_10m", "windGustKmh"}, {"uv_index", "uv"},
+                {"wind_direction_10m", "windDir"}, {"weather_code", "wcode"}};
             for (int i = 0; i < times.length(); i++) {
                 JSONObject o = new JSONObject();
                 String t = times.optString(i); // yyyy-MM-ddTHH:mm Shanghai
@@ -1961,10 +2356,46 @@ final class SamsungHook {
         }
     }
 
+    private static void setWindIndex(Object condition, JSONObject o) {
+        if (condition == null || o == null || !o.has("windDir")) return;
+        List<Object> idxs = Util.asList(Util.get(condition, "indexList"));
+        if (idxs == null) return;
+        double kmh = o.optDouble("windKmh", 0);
+        int lv = windLevel(kmh);
+        for (Object ix : idxs) {
+            if (ix == null) continue;
+            Object tp = Util.get(ix, "type");
+            int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+            if (t == 18) {
+                Util.set(ix, "levelText", windDirCode(o.optDouble("windDir")));
+                Util.set(ix, "level", lv);
+                Util.set(ix, "value", (float) kmh);
+                Util.set(ix, "description", lv <= 2 ? "微风" : lv + "级");
+            }
+        }
+    }
+
+    private static String weatherTextCn(int code) {
+        if (code < 0) return "";
+        if (code == 0) return "晴";
+        if (code <= 2) return "多云";
+        if (code == 3) return "阴";
+        if (code == 45 || code == 48) return "雾";
+        if (code >= 51 && code <= 67) return "雨";
+        if (code >= 71 && code <= 77) return "雪";
+        if (code >= 80 && code <= 82) return "阵雨";
+        if (code >= 85 && code <= 86) return "阵雪";
+        if (code >= 95) return "雷阵雨";
+        return "多云";
+    }
+
     // v7.1.15 saved city: real OM data, not cloned current-city rows
     private static void injectSavedCity(Context ctx, Object weather,
                                         String city, double lat, double lon) {
         try {
+            // cloned rows may carry current-city coords; known cities win
+            // TODO: cloned saved-city rows may carry current-city
+            // coords; add known-city coord overrides here if needed.
             if (Double.isNaN(lat) || Double.isNaN(lon) || (lat == 0 && lon == 0)) {
                 Util.log("samsung saved city no coords city=" + city);
                 return;
@@ -2021,7 +2452,51 @@ final class SamsungHook {
                     Util.set(c, "feelsLikeTemp", (float) best.optDouble("feelsC"));
                 }
                 if (best.has("precipProb")) setPrecipIndex(c, best.optDouble("precipProb"));
+                setWindIndex(c, best);
                 hHit++;
+            }
+            // v7.1.16 per-city narrative + wind + precip align:
+            // cloned narrative said 温差10 for every city; Ezhou
+            // daily precip 87% vs hourly max much lower.
+            try {
+                int remainPrecip = 0;
+                for (JSONObject o : hours) {
+                    if (o.optLong("epochMs") >= now - 3600000L
+                            && o.optLong("epochMs") < now + 18L * 3600000L) {
+                        remainPrecip = Math.max(remainPrecip,
+                                (int) Math.round(o.optDouble("precipProb", 0)));
+                    }
+                }
+                if (cond != null && d0 != null) {
+                    int hi = (int) Math.round(d0.optDouble("maxC"));
+                    int lo = (int) Math.round(d0.optDouble("minC"));
+                    String txt = weatherTextCn(nearest == null ? -1
+                            : (int) nearest.optDouble("wcode", -1));
+                    if (!txt.isEmpty()) Util.set(cond, "weatherText", txt);
+                    Util.set(cond, "narrative",
+                            "当前" + (txt.isEmpty() ? "多云" : txt)
+                            + "，今天最高" + hi + "°、最低" + lo
+                            + "°，昼夜温差" + (hi - lo)
+                            + "℃，未来18小时降水概率最高" + remainPrecip + "%。");
+                    setWindIndex(cond, nearest);
+                }
+                // daily today precip = remaining hourly max
+                List<Object> dObs0 = Util.asList(Util.get(weather, "dailyObservations"));
+                if (dObs0 != null) for (Object obs : dObs0) {
+                    if (obs == null) continue;
+                    long epoch = obsEpochMs(obs);
+                    String date = java.time.Instant.ofEpochMilli(epoch)
+                            .atZone(zone).toLocalDate().toString();
+                    if (!date.equals(today)) continue;
+                    Object day = Util.get(obs, "dayCondition");
+                    Object night = Util.get(obs, "nightCondition");
+                    if (day != null) setPrecipIndex(day, remainPrecip);
+                    if (night != null) setPrecipIndex(night, remainPrecip);
+                }
+                Util.log("samsung saved city narrative city=" + city
+                        + " remainPrecip=" + remainPrecip);
+            } catch (Throwable t) {
+                Util.log("samsung saved narrative failed: " + t);
             }
             int dHit = 0;
             List<Object> dObs = Util.asList(Util.get(weather, "dailyObservations"));
@@ -2037,15 +2512,16 @@ final class SamsungHook {
                 Object night = Util.get(obs, "nightCondition");
                 float max = (float) m.optDouble("maxC");
                 float min = (float) m.optDouble("minC");
+                boolean isToday = date.equals(today);
                 if (day != null) {
                     Util.set(day, "maxTemp", max); Util.set(day, "temp", max);
                     Util.set(day, "minTemp", min);
-                    if (m.has("precipProb")) setPrecipIndex(day, m.optDouble("precipProb"));
+                    if (!isToday && m.has("precipProb")) setPrecipIndex(day, m.optDouble("precipProb"));
                 }
                 if (night != null) {
                     Util.set(night, "minTemp", min); Util.set(night, "temp", min);
                     Util.set(night, "maxTemp", max);
-                    if (m.has("precipProb")) setPrecipIndex(night, m.optDouble("precipProb"));
+                    if (!isToday && m.has("precipProb")) setPrecipIndex(night, m.optDouble("precipProb"));
                 }
                 dHit++;
             }

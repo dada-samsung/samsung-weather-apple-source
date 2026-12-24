@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.dada.appleweather"
-    android:versionCode="725"
-    android:versionName="7.1.15">
+    android:versionCode="727"
+    android:versionName="7.1.17">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <application
