@@ -3203,6 +3203,18 @@ final class SamsungHook {
                                     (android.widget.TextView)
                                             param.thisObject);
                         }
+                        // v7.1.25: native bind can land after our
+                        // snapshot rewrite and repaint 上午1:45.
+                        // Rewrite any native footer text in place
+                        // the moment it is set.
+                        String fixed = rewriteUpdatedText(text);
+                        if (!fixed.equals(text)) {
+                            footerUpdating = true;
+                            try {
+                                ((android.widget.TextView)
+                                        param.thisObject).setText(fixed);
+                            } finally { footerUpdating = false; }
+                        }
                     } catch (Throwable ignored) {}
                 }
             });
