@@ -1,5 +1,9 @@
 # Samsung Weather — Apple Source (三星天气苹果源模块)
 
+[![Build APK](https://github.com/dada-samsung/samsung-weather-apple-source/actions/workflows/build.yml/badge.svg)](https://github.com/dada-samsung/samsung-weather-apple-source/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/dada-samsung/samsung-weather-apple-source?include_prereleases)](https://github.com/dada-samsung/samsung-weather-apple-source/releases)
+
 把 Apple Weather 数据注入三星自带天气（`com.sec.android.daemonapp`）的 LSPosed 模块。
 保留三星原生 UI，换掉数据源：当前温度、逐小时、逐日走苹果源；详情走国际版原生页，无新闻流/广告。
 
@@ -57,4 +61,4 @@ GitHub Actions 每次 push 自动云端编译，APK 在运行的 Artifacts 里�
 
 ## 反馈
 
-提 Issue 请附：机型、One UI/daemonapp 版本、模块版本、复现步骤、截图。
+提 Issue 请用模板附机型/版本/步骤/截图。贡献见 [CONTRIBUTING.md](CONTRIBUTING.md)，更新见 [CHANGELOG.md](CHANGELOG.md)。

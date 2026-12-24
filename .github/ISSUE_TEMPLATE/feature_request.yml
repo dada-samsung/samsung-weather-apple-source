@@ -1,0 +1,8 @@
+name: Feature request / 功能建议
+description: 建议一个新功能或机型适配
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: 想要什么, description: 说清场景和期望效果}
+    validations: {required: true}
