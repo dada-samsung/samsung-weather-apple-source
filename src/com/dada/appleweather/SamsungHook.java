@@ -870,7 +870,7 @@ final class SamsungHook {
             switch (kind) {
                 case "uv": key = "uv"; unit = ""; label = "当前紫外线指数"; break;
                 case "humidity": key = "humidity"; unit = "%"; label = "当前湿度"; break;
-                case "wind": key = "windKmh"; unit = " km/h"; label = "当前风速"; break;
+                case "wind": key = "windKmh"; unit = "级"; label = "当前风力"; break;
                 case "pressure": key = "pressureHpa"; unit = " hPa"; label = "当前气压"; break;
                 case "visibility": key = "visibilityKm"; unit = " km"; label = "当前能见度"; break;
                 case "dew": key = "dewC"; unit = "°"; label = "当前露点"; break;
@@ -908,9 +908,9 @@ final class SamsungHook {
                 if (!Double.isNaN(tileVal)) {
                     if (kind.equals("wind")) {
                         double lv = aqiCap.optDouble("idx_18_level", -1);
-                        bigVal = lv >= 0 && lv <= 2 ? "微风"
-                                : lv > 2 ? Math.round(lv) + " 级"
-                                : windLevel(cur.optDouble("windKmh", 0)) + " 级";
+                        bigVal = (lv >= 0 ? Math.round(lv)
+                                : windLevel(cur.optDouble("windKmh", 0)))
+                                + "级";
                     } else if (kind.equals("visibility") && tileVal >= 30) {
                         bigVal = "无限制";
                     } else {
@@ -938,7 +938,6 @@ final class SamsungHook {
                 int lv = lv2 >= 0 ? (int) Math.round(lv2)
                         : windLevel(cur.optDouble("windKmh", 0));
                 row(h, "风力等级", lv + "级");
-                row(h, "风速范围", windRange(lv));
             }
             if (kind.equals("uv")) {
                 // v7.1.16 night UV must be 0 (Apple cur uv=0, tile=1)
@@ -1012,6 +1011,10 @@ final class SamsungHook {
                     double v = pt[1] + offset;
                     max = Math.max(max, v); min = Math.min(min, v);
                 }
+                int maxLv = 0;
+                if (kind.equals("wind")) for (double[] pt : pts)
+                    maxLv = Math.max(maxLv, windLevel(Math.max(0, pt[1] + offset)));
+                int lvScale = Math.max(6, Math.min(12, maxLv));
                 for (int i = 0; i < pts.size(); i++) {
                     double v = pts.get(i)[1] + offset;
                     if (kind.equals("uv") || kind.equals("wind")) v = Math.max(0, v);
@@ -1020,10 +1023,16 @@ final class SamsungHook {
                     if (kind.equals("humidity") || kind.equals("uv")) {
                         w = (int) Math.round(v);
                     }
+                    String valText = Math.round(v) + unit;
+                    if (kind.equals("wind")) {
+                        int lvH = windLevel(v);
+                        w = (int) Math.round(lvH * 100.0 / lvScale);
+                        valText = lvH + "级";
+                    }
                     w = Math.max(2, Math.min(100, w));
                     h.append("<div class='row'><span class='k'>")
                      .append(labels.get(i)).append("</span><span>")
-                     .append(Math.round(v)).append(unit)
+                     .append(valText)
                      .append("</span></div><div class='bar'><div class='fill' style='width:")
                      .append(w).append("%'></div></div>");
                 }
@@ -1167,18 +1176,37 @@ final class SamsungHook {
                 String desc = a.optString("eventDescription", "").trim();
                 if (desc.isEmpty()) continue;
                 String key = a.optString("detailKey", "");
-                items.add(new String[]{desc, key});
+                String link = a.optString("linkURL", "");
+                items.add(new String[]{desc, key, link});
             }
         } catch (Throwable t) {
             Util.log("samsung alert detail read failed: " + t);
         }
-        // matched first
-        final String want = wantId;
-        java.util.Collections.sort(items, (a, b) -> {
-            boolean am = !want.isEmpty() && a[1].endsWith(want);
-            boolean bm = !want.isEmpty() && b[1].endsWith(want);
-            return am == bm ? 0 : (am ? -1 : 1);
-        });
+        // v7.1.21 (user: 两条预警点开同一个内容): show ONLY the
+        // clicked alert. Root cause: page rendered every cached
+        // full section, and the full-text cache had no 道路结冰
+        // section (QWeather county page lacks it), so both taps
+        // showed the same 大雾 full text. Now: match clicked alert
+        // by URL id == detailKey suffix / linkURL id, render its
+        // own full section if cached, else its own official
+        // short text — never another alert's content.
+        String[] clicked = null;
+        if (!wantId.isEmpty()) for (String[] it : items) {
+            if (it[1].endsWith(wantId) || it[2].contains("id=" + wantId)) {
+                clicked = it; break;
+            }
+        }
+        if (clicked == null && !items.isEmpty()) clicked = items.get(0);
+        String kw = "";
+        if (clicked != null) {
+            java.util.regex.Matcher km = java.util.regex.Pattern
+                    .compile("^(.+?)(黄色|蓝色|橙色|红色)预警")
+                    .matcher(clicked[0]);
+            if (km.find()) kw = km.group(1).trim();
+        }
+        Util.log("samsung alert detail wantId=" + wantId
+                + " clicked=" + (clicked == null ? "none" : clicked[0])
+                + " kw=" + kw + " items=" + items.size());
         StringBuilder h = new StringBuilder();
         h.append("<!doctype html><html><head><meta charset='utf-8'>")
          .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
@@ -1193,7 +1221,8 @@ final class SamsungHook {
          .append("</style></head><body>");
         h.append("<h1>天气预警</h1><div class='sub'>")
          .append(esc(city)).append(" · 三星天气官方预警</div>");
-        // v7.1.7: full official sections cached by fetchAlertFull
+        // full official sections cached by fetchAlertFull,
+        // filtered to the clicked alert type only
         java.util.List<String[]> full = new java.util.ArrayList<>();
         try {
             java.io.File ff = new java.io.File(ctx.getFilesDir(),
@@ -1202,77 +1231,36 @@ final class SamsungHook {
                     java.nio.charset.StandardCharsets.UTF_8);
             JSONArray secs = new JSONObject(ft).optJSONArray("sections");
             if (secs != null) for (int i = 0; i < secs.length(); i++) {
-                JSONObject s = secs.optJSONObject(i);
-                if (s != null) full.add(new String[]{
-                        s.optString("title", ""), s.optString("body", "")});
+                JSONObject sec = secs.optJSONObject(i);
+                if (sec == null) continue;
+                String title = sec.optString("title", "");
+                if (!kw.isEmpty() && title.contains(kw)) {
+                    full.add(new String[]{title, sec.optString("body", "")});
+                }
             }
         } catch (Throwable ignored) {}
-        if (items.isEmpty() && full.isEmpty()) {
+        if (clicked == null) {
             h.append("<div class='card'><div class='desc'>")
              .append("暂无预警详情，请下拉刷新后重试。</div></div>");
         } else if (!full.isEmpty()) {
-            // matched alert type first, then all sections
-            String[] kws = {"大雾", "道路结冰", "寒潮", "大风", "暴雪", "暴雨"};
-            String wantKw = "";
-            if (!items.isEmpty()) for (String k : kws) {
-                if (items.get(0)[0].contains(k)) { wantKw = k; break; }
-            }
-            final String wk = wantKw;
-            java.util.Collections.sort(full, (a, b) -> {
-                boolean am = !wk.isEmpty() && a[0].contains(wk);
-                boolean bm = !wk.isEmpty() && b[0].contains(wk);
-                return am == bm ? 0 : (am ? -1 : 1);
-            });
-            // v7.1.15 filter expired: only sections matching a
-            // currently-active alert type, and published <36h ago
-            // (寒潮 12-22 section lingered after expiry)
-            java.util.Set<String> activeKws = new java.util.HashSet<>();
-            for (String[] it : items) for (String k : kws) {
-                if (it[0].contains(k)) activeKws.add(k);
-            }
-            java.util.List<String[]> kept = new ArrayList<>();
             for (String[] sec : full) {
-                boolean typeOk = activeKws.isEmpty();
-                for (String k : activeKws) if (sec[0].contains(k)) typeOk = true;
-                if (!typeOk) continue;
-                java.util.regex.Matcher m = java.util.regex.Pattern
-                        .compile("(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})")
-                        .matcher(sec[1]);
-                if (m.find()) {
-                    try {
-                        long pub = java.time.LocalDateTime.of(
-                                Integer.parseInt(m.group(1)),
-                                Integer.parseInt(m.group(2)),
-                                Integer.parseInt(m.group(3)),
-                                Integer.parseInt(m.group(4)),
-                                Integer.parseInt(m.group(5)))
-                                .atZone(java.time.ZoneId.of("Asia/Shanghai"))
-                                .toInstant().toEpochMilli();
-                        if (System.currentTimeMillis() - pub
-                                > 36L * 3600L * 1000L) continue;
-                    } catch (Throwable ignored) {}
-                }
-                kept.add(sec);
-            }
-            full = kept;
-            if (full.isEmpty()) {
-                for (String[] it : items) {
-                    h.append("<div class='card'><div class='desc'>")
-                     .append(esc(it[0])).append("</div></div>");
-                }
-            }
-            for (String[] s : full) {
                 h.append("<div class='card'><div class='desc'><b>")
-                 .append(esc(s[0])).append("</b></div>")
+                 .append(esc(sec[0])).append("</b></div>")
                  .append("<div style='font-size:16px;line-height:1.7;")
                  .append("margin-top:10px;white-space:pre-wrap'>")
-                 .append(esc(s[1])).append("</div></div>");
+                 .append(esc(sec[1])).append("</div></div>");
             }
         } else {
-            for (String[] it : items) {
-                h.append("<div class='card'><div class='desc'>")
-                 .append(esc(it[0])).append("</div></div>");
-            }
+            // full text not in cache (source pages may lag):
+            // trigger a refetch for next open, and show the
+            // official short text + standard 说明/防御指南 for
+            // this alert type instead of an empty placeholder
+            fetchAlertFull(ctx, city);
+            h.append("<div class='card'><div class='desc'>")
+             .append(esc(clicked[0])).append("</div>")
+             .append("<div style='font-size:16px;line-height:1.7;")
+             .append("margin-top:10px;white-space:pre-wrap'>")
+             .append(esc(alertGuide(kw, clicked[0]))).append("</div></div>");
         }
         h.append("<div class='src'>数据来源：国家预警信息发布中心 · 三星天气官方预警</div>")
          .append("</body></html>");
@@ -1283,6 +1271,45 @@ final class SamsungHook {
         } catch (Throwable t) {
             return "about:blank";
         }
+    }
+
+    // standard official 说明/防御指南 by alert type (fallback
+    // when the issuing station's full text is not yet cached)
+    private static String alertGuide(String kw, String desc) {
+        if (kw.contains("道路结冰")) return "说明\n"
+            + "当路表温度低于0℃，出现降水，12小时内可能出现对交通有影响的道路结冰。\n"
+            + "防御指南\n"
+            + "1、交通、公安等部门要按照职责做好道路结冰应对准备工作；\n"
+            + "2、驾驶人员应当注意路况，安全行驶；\n"
+            + "3、行人外出尽量少骑自行车，注意防滑。";
+        if (kw.contains("大雾")) return "说明\n"
+            + "12小时内可能出现能见度小于500米的雾，或者已经出现能见度小于500米、大于等于200米的雾并将持续。\n"
+            + "防御指南\n"
+            + "1、有关部门和单位按照职责做好防雾准备工作；\n"
+            + "2、机场、高速公路、轮渡码头等单位加强交通管理，保障安全；\n"
+            + "3、驾驶人员注意雾的变化，小心驾驶；\n"
+            + "4、户外活动注意安全。";
+        if (kw.contains("寒潮")) return "防御指南\n"
+            + "1、政府及有关部门按照职责做好防寒潮工作；\n"
+            + "2、注意添衣保暖，照顾好老、弱、病人；\n"
+            + "3、对牲畜、家禽和热带、亚热带水果及有关水产品、农作物等采取防寒措施；\n"
+            + "4、做好防风工作。";
+        if (kw.contains("大风")) return "防御指南\n"
+            + "1、政府及相关部门按照职责做好防大风工作；\n"
+            + "2、关好门窗，加固围板、棚架、广告牌等易被风吹动的搭建物；\n"
+            + "3、行人注意尽量少骑自行车，刮风时不要在广告牌、临时搭建物等下面逗留；\n"
+            + "4、有关部门和单位注意森林、草原等防火。";
+        if (kw.contains("暴雪")) return "防御指南\n"
+            + "1、政府及有关部门按照职责做好防雪灾和防冻害准备工作；\n"
+            + "2、交通、铁路、电力、通信等部门应当进行道路、铁路、线路巡查维护，做好道路清扫和积雪融化准备工作；\n"
+            + "3、行人注意防寒防滑，驾驶人员应当采取防滑措施，听从指挥，慢速行驶；\n"
+            + "4、农牧区和种养殖业要备足饲料，做好防雪灾和防冻害准备。";
+        if (kw.contains("暴雨")) return "防御指南\n"
+            + "1、政府及相关部门按照职责做好防暴雨准备工作；\n"
+            + "2、学校、幼儿园采取适当措施，保证学生和幼儿安全；\n"
+            + "3、驾驶人员应当注意道路积水和交通阻塞，确保安全；\n"
+            + "4、检查城市、农田、鱼塘排水系统，做好排涝准备。";
+        return "请关注当地气象台发布的最新预警信息，做好防范。";
     }
 
     private static String esc(String s) {
@@ -2182,16 +2209,24 @@ final class SamsungHook {
 
     private static void fetchAlertFull(final Context ctx, final String city) {
         long now = System.currentTimeMillis();
-        if (now - lastAlertFullFetchMs < 30L * 60L * 1000L) return;
+        if (now - lastAlertFullFetchMs < 10L * 60L * 1000L) return;
         lastAlertFullFetchMs = now;
-        final String url;
+        final String[] urls;
         if (city != null && (city.contains("上湖") || city.contains("巴里坤"))) {
-            url = "https://www.qweather.com/severe-weather/barkol-101131203.html";
+            // v7.1.21: county page misses city-issued alerts
+            // (哈密市气象台道路结冰), merge prefecture page too
+            urls = new String[]{
+                "https://www.qweather.com/severe-weather/barkol-101131203.html",
+                "https://www.qweather.com/severe-weather/hami-101131201.html",
+                "https://www.qweather.com/severe-weather/urumqi-101130101.html"};
         } else {
             return;
         }
         new Thread(() -> {
             try {
+              JSONArray sections = new JSONArray();
+              java.util.Set<String> seenSec = new java.util.HashSet<>();
+              for (String url : urls) {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                         new java.net.URL(url).openConnection();
                 c.setConnectTimeout(10000);
@@ -2206,7 +2241,6 @@ final class SamsungHook {
                         .replaceAll("<[^>]+>", " ")
                         .replace("&nbsp;", " ").replace("&amp;", "&");
                 String[] lines = text.split("\n");
-                JSONArray sections = new JSONArray();
                 JSONObject curSec = null;
                 StringBuilder body = new StringBuilder();
                 for (String raw : lines) {
@@ -2221,7 +2255,9 @@ final class SamsungHook {
                     if (isTitle) {
                         if (curSec != null) {
                             curSec.put("body", body.toString().trim());
-                            sections.put(curSec);
+                            if (seenSec.add(curSec.optString("title")
+                                    + body.toString().trim()))
+                                sections.put(curSec);
                         }
                         curSec = new JSONObject();
                         curSec.put("title", line);
@@ -2234,8 +2270,11 @@ final class SamsungHook {
                 }
                 if (curSec != null) {
                     curSec.put("body", body.toString().trim());
-                    sections.put(curSec);
+                    if (seenSec.add(curSec.optString("title")
+                            + body.toString().trim()))
+                        sections.put(curSec);
                 }
+              }
                 if (sections.length() == 0) {
                     Util.log("samsung alert full parse empty");
                     return;
