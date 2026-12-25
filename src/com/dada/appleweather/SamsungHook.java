@@ -32,6 +32,11 @@ final class SamsungHook {
     private static volatile android.os.FileObserver bridgeObserver;
     private static volatile boolean legacyCleaned;
     private static volatile String lastCurrentCity;
+    // v7.1.32: last page actually viewed (detail state), so saved-city
+    // AQI/moon detail pages stop showing current-city clones.
+    private static volatile String lastViewedCity;
+    private static final java.util.Map<String, double[]> CITY_COORDS =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile String lastAlertsHash = "";
     private static volatile int footerDescResId = 0;
     private static volatile long lastRefreshReqMs = 0;
@@ -769,6 +774,7 @@ final class SamsungHook {
         String city = loc == null ? null : Util.asString(Util.get(loc, "cityName"));
         boolean isCurrent = locCls.endsWith("$LocationOn")
                 || (city != null && city.equals(lastCurrentCity));
+        if (city != null && !city.isEmpty()) lastViewedCity = city;
         if (!isCurrent) {
             Util.log("samsung detail skip non-current city=" + city + " locCls=" + locCls);
             return;
@@ -1020,6 +1026,21 @@ final class SamsungHook {
             default: title = "今日天气";
         }
         String city = lastCurrentCity == null ? "" : lastCurrentCity;
+        // v7.1.32: AQI/moon detail for a saved city uses that city's
+        // own coords (OM air-quality + computed moon times), not the
+        // global current-city capture file.
+        double[] viewedCoords = null;
+        boolean viewedSaved = lastViewedCity != null
+                && !lastViewedCity.equals(lastCurrentCity)
+                && (kind.equals("aqi") || kind.equals("moon"));
+        if (viewedSaved) {
+            city = lastViewedCity;
+            viewedCoords = CITY_COORDS.get(lastViewedCity);
+            if (viewedCoords == null && lastViewedCity.contains("哈密"))
+                viewedCoords = new double[]{42.83, 93.52};
+            if (viewedCoords == null && lastViewedCity.contains("鄂州"))
+                viewedCoords = new double[]{30.39, 114.88};
+        }
         JSONObject snap = freshSnapshot();
         JSONObject cur = snap == null ? null : snap.optJSONObject("current");
         JSONArray hourly = snap == null ? null : snap.optJSONArray("hourly");
@@ -1055,6 +1076,15 @@ final class SamsungHook {
             int aqi = aqiCap == null ? -1 : aqiCap.optInt("aqi", -1);
             int pm25 = aqiCap == null ? -1 : aqiCap.optInt("pm25", -1);
             int pm10 = aqiCap == null ? -1 : aqiCap.optInt("pm10", -1);
+            if (viewedSaved && viewedCoords != null) {
+                JSONObject aq = readAq(ctx, viewedCoords[0], viewedCoords[1]);
+                if (aq != null) {
+                    pm25 = (int) Math.round(aq.optDouble("pm25", -1));
+                    pm10 = (int) Math.round(aq.optDouble("pm10", -1));
+                    aqi = chinaAqi(aq.optDouble("pm25", -1),
+                            aq.optDouble("pm10", -1));
+                } else { aqi = -1; pm25 = -1; pm10 = -1; }
+            }
             h.append("<div class='card'><div class='k'>空气质量指数 AQI</div>");
             if (aqi >= 0) {
                 h.append("<div class='big'>").append(aqi).append("</div>")
@@ -1178,7 +1208,11 @@ final class SamsungHook {
             h.append("</div>");
         } else if (kind.equals("moon")) {
             h.append("<div class='card'>");
-            if (aqiCap != null) {
+            if (viewedSaved && viewedCoords != null) {
+                String[] mt = moonTimes(viewedCoords[0], viewedCoords[1]);
+                row(h, "月出", mt[0]);
+                row(h, "月落", mt[1]);
+            } else if (aqiCap != null) {
                 row(h, "月出", aqiCap.optString("moonrise", ""));
                 row(h, "月落", aqiCap.optString("moonset", ""));
             }
@@ -2945,13 +2979,13 @@ final class SamsungHook {
         if (now - lastAlertFullFetchMs < 10L * 60L * 1000L) return;
         lastAlertFullFetchMs = now;
         final String[] urls;
-        if (city != null && (city.contains("上湖") || city.contains("巴里坤"))) {
+        if (city != null && (false /* desensitized in open source */)) {
             // v7.1.21: county page misses city-issued alerts
             // (哈密市气象台道路结冰), merge prefecture page too
             urls = new String[]{
-                "https://www.qweather.com/severe-weather/barkol-101131203.html",
-                "https://www.qweather.com/severe-weather/hami-101131201.html",
-                "https://www.qweather.com/severe-weather/urumqi-101130101.html"};
+                "",
+                "",
+                ""};
         } else {
             return;
         }
@@ -3117,6 +3151,155 @@ final class SamsungHook {
         }).start();
     }
 
+    // v7.1.32 Open-Meteo air-quality (free, no key), cached 1h per
+    // rounded coords like OM weather. Returns {pm25,pm10} or null.
+    private static final java.util.Map<String, Long> aqFetchAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String aqKey(double lat, double lon) {
+        return String.format(java.util.Locale.US, "aq_%.2f_%.2f.json",
+                lat, lon);
+    }
+
+    private static JSONObject readAq(Context ctx, double lat, double lon) {
+        if (Double.isNaN(lat) || Double.isNaN(lon)) return null;
+        ensureAq(ctx, lat, lon);
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(),
+                    aqKey(lat, lon));
+            if (!f.exists() || f.length() == 0) return null;
+            JSONObject root = new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8));
+            JSONObject cur = root.optJSONObject("current");
+            if (cur == null) return null;
+            JSONObject o = new JSONObject();
+            if (!cur.isNull("pm2_5")) o.put("pm25", cur.optDouble("pm2_5"));
+            if (!cur.isNull("pm10")) o.put("pm10", cur.optDouble("pm10"));
+            return o.length() > 0 ? o : null;
+        } catch (Throwable t) { return null; }
+    }
+
+    private static void ensureAq(final Context ctx, final double lat,
+                                 final double lon) {
+        if (Double.isNaN(lat) || Double.isNaN(lon)
+                || (lat == 0 && lon == 0)) return;
+        final String key = aqKey(lat, lon);
+        java.io.File f = new java.io.File(ctx.getFilesDir(), key);
+        long now = System.currentTimeMillis();
+        if (f.exists() && now - f.lastModified() < 60L * 60L * 1000L) return;
+        Long last = aqFetchAt.get(key);
+        if (last != null && now - last < 10L * 60L * 1000L) return;
+        aqFetchAt.put(key, now);
+        new Thread(() -> {
+            try {
+                String url = "https://air-quality-api.open-meteo.com"
+                        + "/v1/air-quality?latitude=" + lat
+                        + "&longitude=" + lon
+                        + "&current=pm10,pm2_5&timezone=Asia%2FShanghai";
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                String text = new String(c.getInputStream().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                new JSONObject(text);
+                java.io.File tmp = new java.io.File(ctx.getFilesDir(),
+                        key + ".tmp");
+                try (java.io.FileOutputStream o =
+                        new java.io.FileOutputStream(tmp)) {
+                    o.write(text.getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+                java.io.File dst = new java.io.File(ctx.getFilesDir(), key);
+                if (dst.exists()) dst.delete();
+                tmp.renameTo(dst);
+                Util.log("samsung aq fetched " + key);
+            } catch (Throwable t) {
+                Util.log("samsung aq fetch failed " + key + ": " + t);
+            }
+        }).start();
+    }
+
+    // China AQI from PM2.5/PM10 (HJ 633 breakpoints), max of sub-indexes
+    private static int chinaAqi(double pm25, double pm10) {
+        int a = iaqi(pm25, new double[]{0, 35, 75, 115, 150, 250, 350, 500});
+        int b = iaqi(pm10, new double[]{0, 50, 150, 250, 350, 420, 500, 600});
+        return Math.max(a, b);
+    }
+
+    private static int iaqi(double c, double[] bp) {
+        if (c < 0 || Double.isNaN(c)) return -1;
+        int[] idx = {0, 50, 100, 150, 200, 300, 400, 500};
+        for (int i = 1; i < bp.length; i++) {
+            if (c <= bp[i]) {
+                double v = (idx[i] - idx[i - 1]) / (bp[i] - bp[i - 1])
+                        * (c - bp[i - 1]) + idx[i - 1];
+                return (int) Math.round(v);
+            }
+        }
+        return 500;
+    }
+
+    // v7.1.32 moonrise/moonset for lat/lon today (Asia/Shanghai),
+    // SunCalc low-precision moon position, altitude crossing +0.125
+    // deg (upper limb), 10-min scan + interpolation. Returns
+    // {"上午/下午 h:mm" rise, set}, empty when none that day.
+    private static String[] moonTimes(double lat, double lon) {
+        String rise = "", set = "";
+        try {
+            java.time.ZoneId zone = java.time.ZoneId.of("Asia/Shanghai");
+            java.time.LocalDate today = java.time.LocalDate.now(zone);
+            long startMs = today.atStartOfDay(zone).toInstant()
+                    .toEpochMilli();
+            double prevAlt = Double.NaN;
+            long prevMs = 0;
+            for (int i = 0; i <= 144; i++) {
+                long ms = startMs + i * 600_000L;
+                double alt = moonAltDeg(ms, lat, lon) - 0.125;
+                if (!Double.isNaN(prevAlt) && prevAlt * alt < 0) {
+                    double frac = Math.abs(prevAlt)
+                            / (Math.abs(prevAlt) + Math.abs(alt));
+                    long tc = prevMs + (long) (600_000L * frac);
+                    java.time.LocalTime lt = java.time.Instant
+                            .ofEpochMilli(tc).atZone(zone).toLocalTime();
+                    int hh = lt.getHour();
+                    String period = hh < 6 ? "凌晨" : hh < 12 ? "上午"
+                            : hh < 18 ? "下午" : "晚上";
+                    int h12 = hh % 12 == 0 ? 12 : hh % 12;
+                    String txt = period + h12 + ":"
+                            + String.format(java.util.Locale.US, "%02d",
+                                    lt.getMinute());
+                    if (alt > prevAlt) rise = txt; else set = txt;
+                }
+                prevAlt = alt; prevMs = ms;
+            }
+        } catch (Throwable ignored) {}
+        return new String[]{rise, set};
+    }
+
+    private static double moonAltDeg(long epochMs, double lat, double lon) {
+        double rad = Math.PI / 180.0;
+        double d = epochMs / 86400000.0 - 0.5 + 2440588 - 2451545;
+        double L = rad * (218.316 + 13.176396 * d);
+        double M = rad * (134.963 + 13.064993 * d);
+        double F = rad * (93.272 + 13.229350 * d);
+        double l = L + rad * 6.289 * Math.sin(M);
+        double b = rad * 5.128 * Math.sin(F);
+        double e = rad * 23.4397;
+        double ra = Math.atan2(Math.sin(l) * Math.cos(e)
+                - Math.tan(b) * Math.sin(e), Math.cos(l));
+        double dec = Math.asin(Math.sin(b) * Math.cos(e)
+                + Math.cos(b) * Math.sin(e) * Math.sin(l));
+        double sid = rad * (280.16 + 360.9856235 * d) - rad * -lon;
+        double H = sid - ra;
+        double phi = rad * lat;
+        double alt = Math.asin(Math.sin(phi) * Math.sin(dec)
+                + Math.cos(phi) * Math.cos(dec) * Math.cos(H));
+        return alt / rad;
+    }
+
     // OM daily entry for date -> {maxC,minC,precipProb,uv} or null
     private static JSONObject omDaily(JSONObject om, String date) {
         try {
@@ -3272,6 +3455,8 @@ final class SamsungHook {
                 Util.log("samsung saved city no coords city=" + city);
                 return;
             }
+            if (city != null) CITY_COORDS.put(city, new double[]{lat, lon});
+            ensureAq(ctx, lat, lon);
             JSONObject om = readOm(ctx, lat, lon);
             if (om == null) {
                 Util.log("samsung saved city om pending city=" + city);
@@ -3403,6 +3588,59 @@ final class SamsungHook {
                                                     "Asia/Shanghai"))
                                             .toInstant().toEpochMilli();
                                     Util.set(ix, "value", (float) ep);
+                                }
+                            }
+                            // v7.1.32: AQI/moon tiles were the last
+                            // clones (优35 + same moonrise/set on all
+                            // cities): AQI from OM air-quality for
+                            // this city's coords, moon times computed
+                            // astronomically for this lat/lon.
+                            if (t == 16 || t == 17 || t == 26) {
+                                JSONObject aq = readAq(ctx,
+                                        CITY_COORDS.getOrDefault(city,
+                                                new double[]{Double.NaN,
+                                                        Double.NaN})[0],
+                                        CITY_COORDS.getOrDefault(city,
+                                                new double[]{Double.NaN,
+                                                        Double.NaN})[1]);
+                                if (aq != null) {
+                                    double pm25 = aq.optDouble("pm25", -1);
+                                    double pm10 = aq.optDouble("pm10", -1);
+                                    int aqi = chinaAqi(pm25, pm10);
+                                    if (t == 17 && pm25 >= 0)
+                                        Util.set(ix, "value", (float) pm25);
+                                    if (t == 16 && pm10 >= 0)
+                                        Util.set(ix, "value", (float) pm10);
+                                    if (t == 26 && aqi >= 0) {
+                                        int cat = aqi <= 50 ? 1
+                                                : aqi <= 100 ? 2
+                                                : aqi <= 150 ? 3
+                                                : aqi <= 200 ? 4 : 5;
+                                        Util.set(ix, "value", (float) aqi);
+                                        Util.set(ix, "level", cat);
+                                        Util.set(ix, "category", cat);
+                                        Util.set(ix, "levelText",
+                                                cat == 1 ? "优"
+                                                : cat == 2 ? "良"
+                                                : cat == 3 ? "轻度污染"
+                                                : "污染");
+                                        Util.set(ix, "description",
+                                                (cat == 1 ? "优"
+                                                : cat == 2 ? "良"
+                                                : cat == 3 ? "轻度污染"
+                                                : "污染") + " " + aqi);
+                                    }
+                                }
+                            }
+                            if (t == 55 || t == 56) {
+                                double[] cc = CITY_COORDS.get(city);
+                                if (cc != null) {
+                                    String[] mt = moonTimes(cc[0], cc[1]);
+                                    String moonTxt = t == 55 ? mt[0] : mt[1];
+                                    if (!moonTxt.isEmpty()) {
+                                        Util.set(ix, "text", moonTxt);
+                                        Util.set(ix, "levelText", moonTxt);
+                                    }
                                 }
                             }
                             if (k != null && nearest.has(k)) {
