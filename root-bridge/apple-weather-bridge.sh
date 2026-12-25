@@ -65,11 +65,6 @@ sync_now() {
   if [ "$ok" = "1" ]; then
     LAST_SYNC_MTIME="$mtime"
     log "synced forecast.json mtime=$mtime size=$(stat -c %s "$SRC" 2>/dev/null)"
-    # refresh Apple Weather widgets in the same module package
-    for w in WidgetSmall WidgetMedium WidgetLarge WidgetDaily WidgetSun; do
-      am broadcast -a android.appwidget.action.APPWIDGET_UPDATE \
-        -n "com.dada.appleweather/.$w" >/dev/null 2>&1
-    done
   else
     log "sync failed mtime=$mtime"
   fi
@@ -77,6 +72,15 @@ sync_now() {
 
 fetched_at() {
   grep -o '"fetchedAt":[0-9]*' "$SRC" 2>/dev/null | head -1 | cut -d: -f2
+}
+
+# Toybox arithmetic/test is 32-bit signed: 13-digit epoch-ms overflows!
+# Convert epoch-ms to 10-digit epoch-s before integer comparisons.
+to_sec() {
+  v=$(printf '%s' "$1" | tr -cd '0-9')
+  if [ "${#v}" -gt 10 ]; then v=${v%???}; fi
+  [ -n "$v" ] || v=0
+  echo "$v"
 }
 
 # Gemini方案: Hello+宿主(daemonapp/模块)不冻结豁免+电池不受限制永不休眠.
@@ -108,6 +112,7 @@ wake_hello() {
   # HomeActivity launches into it (visible there, invisible to user),
   # fetches fresh Apple data in seconds. No foreground steal, no popup.
   base=$(fetched_at); [ -n "$base" ] || base=0
+  base_s=$(to_sec "$base")
   log "wake hello via virtual display baseFetchedAt=$base"
   if [ ! -f "$VDISP_DEX" ]; then
     log "refresh FAIL vdisp dex missing $VDISP_DEX"
@@ -135,7 +140,8 @@ wake_hello() {
   while [ "$i" -lt 20 ]; do
     sleep 2; i=$((i+1))
     cur=$(fetched_at); [ -n "$cur" ] || cur=0
-    if [ "$cur" -gt "$base" ]; then
+    cur_s=$(to_sec "$cur")
+    if [ "$cur_s" -gt "$base_s" ] || { [ "$cur_s" -eq "$base_s" ] && [ "$cur" != "$base" ] && [ "$cur_s" -gt 0 ]; }; then
       log "refresh OK via vdisp$disp fetchedAt $base -> $cur after $((i*2))s"
       kill "$vpid" 2>/dev/null
       sync_now force; return 0
@@ -260,10 +266,15 @@ while true; do
   fi
   now=$(date +%s)
   mtime=$(stat -c %Y "$SRC" 2>/dev/null || echo 0)
-  age=$((now - mtime))
+  fsec=$(to_sec "$(fetched_at)")
+  ts="$mtime"
+  if [ "$fsec" -gt 0 ] && [ "$fsec" -lt "$ts" ]; then
+    ts="$fsec"
+  fi
+  age=$((now - ts))
   if [ "$age" -gt 900 ] && [ $((now - LAST_WAKE)) -ge 600 ]; then
     LAST_WAKE=$now
-    log "data stale age=${age}s, waking hello"
+    log "data stale age=${age}s (mtime=$mtime fetched=$fsec), waking hello"
     wake_hello
   fi
 done

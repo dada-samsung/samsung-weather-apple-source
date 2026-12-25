@@ -40,7 +40,7 @@ final class ForecastConvert {
         putS(root, "timezone", fc.optString("timezone", null));
         // v1.6: snapshot coordinates (wrapper.query lat/lon strings) so the
         // Samsung side can refuse injecting this place's temperature into
-        // other saved cities (bug: Balikun temp shown on Ezhou page).
+        // other saved cities (bug: current-location temp shown on saved-city page).
         JSONObject query = wrapper.optJSONObject("query");
         Float qLat = query == null ? null : parseCoord(query.optString("lat", null));
         Float qLon = query == null ? null : parseCoord(query.optString("lon", null));
@@ -71,6 +71,7 @@ final class ForecastConvert {
         putF(cur, "cloudCover", num(currently, "cloudCover"));
         putF(cur, "precipIntensity", num(currently, "precipIntensity"));
         putS(cur, "windBearingCode", currently.optString("windBearingCode", null));
+        putF(cur, "windBearing", num(currently, "windBearing"));
         Float vis = num(currently, "visibility");
         if (vis == null) vis = parseRangeMax(currently.optString("visibilityWithUnitsLong", null));
         if (vis != null) putF(cur, "visibilityKm", Util.visibilityToKm(vis, visibilityUnit));
@@ -103,7 +104,10 @@ final class ForecastConvert {
                 Float hg = num(h, "windGust");
                 if (hg != null) putF(o, "windGustKmh", Util.windToKmh(hg, windUnit));
                 Float w = num(h, "windSpeed");
+                if (w == null) w = parseRangeMax(h.optString("windSpeedWithUnits", null));
                 if (w != null) putF(o, "windKmh", Util.windToKmh(w, windUnit));
+                putS(o, "windBearingCode", h.optString("windBearingCode", null));
+                putF(o, "windBearing", num(h, "windBearing"));
                 putI(o, "uv", h.isNull("uvIndex") ? null : h.optInt("uvIndex"));
                 hourly.put(o);
             }

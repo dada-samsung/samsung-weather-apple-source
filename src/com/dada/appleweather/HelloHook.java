@@ -51,6 +51,8 @@ final class HelloHook {
     // (sourceKey=apple_weather, source="Apple Weather"). Poll that cache file
     // inside the Hello process and convert it to the same snapshot format.
     private static volatile long lastFetchedAt = 0;
+    private static volatile long lastPollMtime = 0;
+    private static volatile long lastPollLen = -1;
 
     // v1.4: on-device evidence (2026-12-24) shows Samsung freezes the Hello
     // process (wchan=get_signal) seconds after it leaves foreground, so a
@@ -128,7 +130,9 @@ final class HelloHook {
             if (!force && now - lastAutoRefreshMs < 15 * 60 * 1000L) return;
             if (force && now - lastAutoRefreshMs < 30 * 1000L) return;
             java.io.File f = new java.io.File(ctx.getFilesDir(), "forecast.json");
-            long ageMs = f.exists() ? now - f.lastModified() : Long.MAX_VALUE;
+            long mtimeAge = f.exists() ? now - f.lastModified() : Long.MAX_VALUE;
+            long fetchedAge = lastFetchedAt > 0 ? now - lastFetchedAt : mtimeAge;
+            long ageMs = Math.max(mtimeAge, fetchedAge);
             if (!force && ageMs < 15 * 60 * 1000L) {
                 Util.log("hello auto-refresh skip fresh ageMin=" + (ageMs / 60000));
                 return;
@@ -175,7 +179,7 @@ final class HelloHook {
             Class<?> wmCls = Class.forName("i6.o", false, cl);
             Object wm = wmCls.getMethod("d", Context.class).invoke(null, ctx);
             wmCls.getMethod("c", String.class, int.class, request.getClass())
-                    .invoke(wm, "dadaAppleRefresh"+System.currentTimeMillis(), 0, request);
+                    .invoke(wm, "dadaAppleRefresh", 0, request);
             Util.log("hello WidgetWorker enqueued (obfuscated h6.q/i6.o)");
         }
     }
@@ -203,7 +207,7 @@ final class HelloHook {
                     @Override public void onEvent(int event, String path) {
                         if ("forecast.json".equals(path)) {
                             Util.log("hello observer forecast.json event=" + event);
-                            triggerPoll();
+                            triggerPoll(true);
                         }
                     }
                 };
@@ -219,8 +223,12 @@ final class HelloHook {
     }
 
     private static void triggerPoll() {
+        triggerPoll(false);
+    }
+
+    private static void triggerPoll(boolean force) {
         long now = System.currentTimeMillis();
-        if (now - lastPollTriggerMs < 10_000L) return;
+        if (!force && now - lastPollTriggerMs < 10_000L) return;
         lastPollTriggerMs = now;
         Thread t = new Thread(() -> {
             // forecast.json is written around the same time the UI builds
@@ -250,22 +258,40 @@ final class HelloHook {
             Util.log("hello poll: forecast.json missing/empty");
             return;
         }
+        long mtime = f.lastModified();
+        long flen = f.length();
+        if (lastFetchedAt > 0 && mtime == lastPollMtime && flen == lastPollLen) {
+            return;
+        }
         String text = new String(java.nio.file.Files.readAllBytes(f.toPath()),
                 java.nio.charset.StandardCharsets.UTF_8);
         JSONObject wrapper = new JSONObject(text);
         long fetchedAt = wrapper.optLong("fetchedAt", 0L);
-        if (fetchedAt <= lastFetchedAt) return; // strictly increasing only
+        if (fetchedAt <= lastFetchedAt) {
+            lastPollMtime = mtime;
+            lastPollLen = flen;
+            return; // strictly increasing only
+        }
         // v1.5: conversion shared with SamsungHook root file bridge.
         JSONObject root = ForecastConvert.convert(text);
-        if (root == null) { lastFetchedAt = fetchedAt; return; }
+        if (root == null) {
+            lastFetchedAt = fetchedAt;
+            lastPollMtime = mtime;
+            lastPollLen = flen;
+            return;
+        }
         JSONObject cur = root.optJSONObject("current");
         JSONArray hourly = root.optJSONArray("hourly");
         JSONArray daily = root.optJSONArray("daily");
         if (deliver(ctx, root.toString())) {
             lastFetchedAt = fetchedAt;
+            lastPollMtime = mtime;
+            lastPollLen = flen;
             Util.log("hello snapshot written from forecast.json tempC="
-                    + cur.optDouble("tempC", Double.NaN) + " icon=" + cur.optString("icon")
-                    + " hourly=" + hourly.length() + " daily=" + daily.length());
+                    + (cur == null ? Double.NaN : cur.optDouble("tempC", Double.NaN))
+                    + " icon=" + (cur == null ? "" : cur.optString("icon"))
+                    + " hourly=" + (hourly == null ? 0 : hourly.length())
+                    + " daily=" + (daily == null ? 0 : daily.length()));
         } else {
             Util.log("hello forecast.json snapshot deliver failed");
         }
@@ -372,6 +398,8 @@ final class HelloHook {
         root.put("updatedAtMs", now);
         root.put("sourceKey", sourceKey);
         putS(root, "timezone", Util.asString(Util.get(forecast, "timezone")));
+        putF(root, "lat", Util.asFloat(Util.get(forecast, "latitude")));
+        putF(root, "lon", Util.asFloat(Util.get(forecast, "longitude")));
 
         JSONObject cur = new JSONObject();
         if (rawTemp != null) putF(cur, "tempC", Util.tempToC(rawTemp, tempUnit));
@@ -383,16 +411,21 @@ final class HelloHook {
         putS(cur, "summary", Util.asString(Util.get(currently, "summary")));
         putS(cur, "time", curTime);
         putF(cur, "humidity", Util.ratioToPercent(Util.asFloat(Util.get(currently, "humidity"))));
+        putF(cur, "cloudCover", Util.asFloat(Util.get(currently, "cloudCover")));
+        putF(cur, "precipIntensity", Util.asFloat(Util.get(currently, "precipIntensity")));
         Float pressure = Util.asFloat(Util.get(currently, "pressure"));
         if (pressure != null) putF(cur, "pressureHpa", Util.pressureToHpa(pressure, pressureUnit));
         putI(cur, "uv", Util.asInt(Util.get(currently, "uvIndex")));
         putI(cur, "aqi", Util.asInt(Util.get(currently, "aqi")));
         Float gust = Util.asFloat(Util.get(currently, "windGust"));
         if (gust != null) putF(cur, "windGustKmh", Util.windToKmh(gust, windUnit));
-        Float wind = Util.asFloat(Util.get(currently, "windSpeedWithUnits"));
+        Float wind = Util.asFloat(Util.get(currently, "windSpeed"));
+        if (wind == null) wind = parseRangeMax(Util.asString(Util.get(currently, "windSpeedWithUnits")));
         if (wind != null) putF(cur, "windKmh", Util.windToKmh(wind, windUnit));
         putS(cur, "windBearingCode", Util.asString(Util.get(currently, "windBearingCode")));
-        Float vis = Util.asFloat(Util.get(currently, "visibilityWithUnitsLong"));
+        putF(cur, "windBearing", Util.asFloat(Util.get(currently, "windBearing")));
+        Float vis = Util.asFloat(Util.get(currently, "visibility"));
+        if (vis == null) vis = parseRangeMax(Util.asString(Util.get(currently, "visibilityWithUnitsLong")));
         if (vis != null) putF(cur, "visibilityKm", Util.visibilityToKm(vis, visibilityUnit));
         root.put("current", cur);
 
@@ -411,8 +444,21 @@ final class HelloHook {
                 putS(o, "icon", Util.asString(Util.get(h, "icon")));
                 putF(o, "precipProb", Util.ratioToPercent(Util.asFloat(Util.get(h, "precipProbability"))));
                 putF(o, "humidity", Util.ratioToPercent(Util.asFloat(Util.get(h, "humidity"))));
+                putF(o, "cloudCover", Util.ratioToPercent(Util.asFloat(Util.get(h, "cloudCover"))));
+                Float hd = Util.asFloat(Util.get(h, "dewPoint"));
+                if (hd != null) putF(o, "dewC", Util.tempToC(hd, tempUnit));
+                Float hp = Util.asFloat(Util.get(h, "pressure"));
+                if (hp != null) putF(o, "pressureHpa", Util.pressureToHpa(hp, pressureUnit));
+                Float hv = Util.asFloat(Util.get(h, "visibility"));
+                if (hv == null) hv = parseRangeMax(Util.asString(Util.get(h, "visibilityWithUnitsLong")));
+                if (hv != null) putF(o, "visibilityKm", Util.visibilityToKm(hv, visibilityUnit));
+                Float hg = Util.asFloat(Util.get(h, "windGust"));
+                if (hg != null) putF(o, "windGustKmh", Util.windToKmh(hg, windUnit));
                 Float w = Util.asFloat(Util.get(h, "windSpeed"));
+                if (w == null) w = parseRangeMax(Util.asString(Util.get(h, "windSpeedWithUnits")));
                 if (w != null) putF(o, "windKmh", Util.windToKmh(w, windUnit));
+                putS(o, "windBearingCode", Util.asString(Util.get(h, "windBearingCode")));
+                putF(o, "windBearing", Util.asFloat(Util.get(h, "windBearing")));
                 putI(o, "uv", Util.asInt(Util.get(h, "uvIndex")));
                 hourly.put(o);
             }
