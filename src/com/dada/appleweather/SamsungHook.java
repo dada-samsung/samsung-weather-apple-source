@@ -92,6 +92,7 @@ final class SamsungHook {
         installManualRefreshHook(cl);
         installFooterViewHook();
         installFloatingToolbarHook(cl);
+        installVisibilityPhraseHook(cl);
         // v7.0 (user 2026-12-24): all custom UI removed, Samsung native UI restored.
         // No redirect hook: system weather opens Samsung UI; only Apple-source
         // data injection (Weather/detail/H5) remains.
@@ -693,6 +694,42 @@ final class SamsungHook {
                 Util.set(timeObj, "isDayOrNight", isDay ? 1 : 2);
             }
         } catch (Throwable ignored) {}
+    }
+
+    // v7.1.31: tile phrase is generated, not stored. Decompiled
+    // GetTwcVisibility.getValueUnlimitedPhrase: value >= 16.1 km
+    // returns R.string.visibility_unlimited (无限制) regardless of
+    // Index.levelText, so setVisibilityTile (v7.1.30) could never
+    // work and injecting Apple 40 km guarantees 无限制. Hook the
+    // converters and rewrite Visibility.phrase to actual km.
+    private static void installVisibilityPhraseHook(ClassLoader cl) {
+        XC_MethodHook hook = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object vis = param.getResult();
+                    if (vis == null) return;
+                    Float v = Util.asFloat(Util.get(vis, "value"));
+                    if (v == null || v <= 0) return;
+                    String txt = Math.round(v) + " km";
+                    Util.set(vis, "phrase", txt);
+                    Util.log("samsung visibility phrase -> " + txt);
+                } catch (Throwable t) {
+                    Util.log("samsung visibility phrase failed: " + t);
+                }
+            }
+        };
+        for (String cn : new String[]{
+                "com.samsung.android.weather.ui.converter.sub.GetTwcVisibility",
+                "com.samsung.android.weather.ui.converter.sub.GetHuaVisibility",
+                "com.samsung.android.weather.ui.converter.sub.GetWniVisibility"}) {
+            try {
+                Class<?> c = Class.forName(cn, false, cl);
+                int n = XposedBridge.hookAllMethods(c, "invoke", hook).size();
+                Util.log("SamsungHook visibility phrase " + cn + " methods=" + n);
+            } catch (Throwable t) {
+                Util.log("SamsungHook visibility phrase " + cn + " failed: " + t);
+            }
+        }
     }
 
     // v7.1.30: homepage visibility tile still showed 无限制 with
