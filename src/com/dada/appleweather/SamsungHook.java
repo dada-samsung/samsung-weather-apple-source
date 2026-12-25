@@ -979,6 +979,56 @@ final class SamsungHook {
         }
     }
 
+    // v7.1.33: parse coords from zuimei detail URL.
+    // l=lon+888,lat+888 (verified in map-tab investigation);
+    // also accept plain lat=/lon= params. Returns {lat,lon} or null.
+    private static double[] parseUrlCoords(String url) {
+        try {
+            String dec = java.net.URLDecoder.decode(url, "UTF-8");
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("[?&]l=(-?[0-9.]+)[,%2C]+(-?[0-9.]+)")
+                    .matcher(dec);
+            if (m.find()) {
+                double a = Double.parseDouble(m.group(1));
+                double b = Double.parseDouble(m.group(2));
+                if (a > 180) a -= 888;
+                if (b > 180) b -= 888;
+                // l=lon,lat
+                if (Math.abs(b) <= 90 && Math.abs(a) <= 180)
+                    return new double[]{b, a};
+            }
+            java.util.regex.Matcher la = java.util.regex.Pattern
+                    .compile("[?&](?:lat|latitude)=(-?[0-9.]+)").matcher(dec);
+            java.util.regex.Matcher lo = java.util.regex.Pattern
+                    .compile("[?&](?:lon|lng|longitude)=(-?[0-9.]+)")
+                    .matcher(dec);
+            if (la.find() && lo.find()) {
+                double lat = Double.parseDouble(la.group(1));
+                double lon = Double.parseDouble(lo.group(1));
+                if (lat > 180) lat -= 888;
+                if (lon > 180) lon -= 888;
+                if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180)
+                    return new double[]{lat, lon};
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String nearestCity(double lat, double lon) {
+        String best = null; double bestD = 4.0; // ~4 degrees gate
+        java.util.Map<String, double[]> known =
+                new java.util.HashMap<>(CITY_COORDS);
+        known.put("哈密市", new double[]{42.83, 93.52});
+        known.put("鄂州市", new double[]{30.39, 114.88});
+        for (java.util.Map.Entry<String, double[]> e : known.entrySet()) {
+            double dLat = e.getValue()[0] - lat;
+            double dLon = e.getValue()[1] - lon;
+            double d = dLat * dLat + dLon * dLon;
+            if (d < bestD) { bestD = d; best = e.getKey(); }
+        }
+        return best;
+    }
+
     // v7.1.14: per-section detail pages, each own data + chart.
     private static String detailDataUrl(Context ctx, String url) {
         // v7.1.16: real mapping is cm_ven param (verified LSPosed log):
@@ -1026,20 +1076,46 @@ final class SamsungHook {
             default: title = "今日天气";
         }
         String city = lastCurrentCity == null ? "" : lastCurrentCity;
-        // v7.1.32: AQI/moon detail for a saved city uses that city's
-        // own coords (OM air-quality + computed moon times), not the
-        // global current-city capture file.
+        // v7.1.33: identify detail city from URL coords, not
+        // lastViewedCity (preloaded pages overwrite it: Hami detail
+        // showed Ezhou). Zuimei URL carries l=lon+888,lat+888 and
+        // il=1 for current location. Parse coords, match nearest
+        // known city; fall back to lastViewedCity only if no coords.
         double[] viewedCoords = null;
-        boolean viewedSaved = lastViewedCity != null
-                && !lastViewedCity.equals(lastCurrentCity)
-                && (kind.equals("aqi") || kind.equals("moon"));
-        if (viewedSaved) {
-            city = lastViewedCity;
-            viewedCoords = CITY_COORDS.get(lastViewedCity);
-            if (viewedCoords == null && lastViewedCity.contains("哈密"))
-                viewedCoords = new double[]{42.83, 93.52};
-            if (viewedCoords == null && lastViewedCity.contains("鄂州"))
-                viewedCoords = new double[]{30.39, 114.88};
+        boolean viewedSaved = false;
+        if (kind.equals("aqi") || kind.equals("moon")) {
+            double[] urlCoords = parseUrlCoords(url);
+            boolean urlCurrentLoc = url.contains("il=1");
+            Util.log("samsung detail city urlCoords="
+                    + (urlCoords == null ? "null"
+                            : urlCoords[0] + "," + urlCoords[1])
+                    + " il1=" + urlCurrentLoc
+                    + " lastViewed=" + lastViewedCity);
+            if (urlCoords != null && !urlCurrentLoc) {
+                String nearest = nearestCity(urlCoords[0], urlCoords[1]);
+                if (nearest != null
+                        && !nearest.equals(lastCurrentCity)) {
+                    viewedSaved = true;
+                    city = nearest;
+                    viewedCoords = CITY_COORDS.get(nearest);
+                    if (viewedCoords == null) viewedCoords = urlCoords;
+                } else if (nearest == null) {
+                    // unknown saved city: use URL coords directly
+                    viewedSaved = true;
+                    viewedCoords = urlCoords;
+                    if (lastViewedCity != null) city = lastViewedCity;
+                }
+            } else if (urlCoords == null && !urlCurrentLoc
+                    && lastViewedCity != null
+                    && !lastViewedCity.equals(lastCurrentCity)) {
+                viewedSaved = true;
+                city = lastViewedCity;
+                viewedCoords = CITY_COORDS.get(lastViewedCity);
+                if (viewedCoords == null && lastViewedCity.contains("哈密"))
+                    viewedCoords = new double[]{42.83, 93.52};
+                if (viewedCoords == null && lastViewedCity.contains("鄂州"))
+                    viewedCoords = new double[]{30.39, 114.88};
+            }
         }
         JSONObject snap = freshSnapshot();
         JSONObject cur = snap == null ? null : snap.optJSONObject("current");
