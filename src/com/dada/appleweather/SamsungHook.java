@@ -35,6 +35,10 @@ final class SamsungHook {
     // v7.1.32: last page actually viewed (detail state), so saved-city
     // AQI/moon detail pages stop showing current-city clones.
     private static volatile String lastViewedCity;
+    // v7.1.34: city actually on screen (touch/resume scan), detail
+    // URL carries no coords and same cityId for every city (verified
+    // 2026-12-25 log), so visible page is the only discriminator.
+    private static volatile String visibleCity;
     private static final java.util.Map<String, double[]> CITY_COORDS =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile String lastAlertsHash = "";
@@ -98,6 +102,7 @@ final class SamsungHook {
         installFooterViewHook();
         installFloatingToolbarHook(cl);
         installVisibilityPhraseHook(cl);
+        installVisibleCityHook();
         // v7.0 (user 2026-12-24): all custom UI removed, Samsung native UI restored.
         // No redirect hook: system weather opens Samsung UI; only Apple-source
         // data injection (Weather/detail/H5) remains.
@@ -200,6 +205,100 @@ final class SamsungHook {
     // locationInfoState subclass LocationOn = current-location entry),
     // a path that does not reuse the injected Weather object. Rewrite
     // its temp strings format-preserving, current-location only.
+
+    // v7.1.34: track on-screen city. Preloaded pager pages overwrite
+    // lastViewedCity at launch (Ezhou last), detail URL has no coords
+    // and identical cityId. Scan decor view after touch-up / resume:
+    // pick known city TextView whose visible rect is on screen,
+    // topmost+largest wins (page title). Off-screen preloads excluded.
+    private static void installVisibleCityHook() {
+        try {
+            XC_MethodHook touch = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        android.view.MotionEvent ev =
+                                (android.view.MotionEvent) p.args[0];
+                        if (ev.getActionMasked()
+                                != android.view.MotionEvent.ACTION_UP) return;
+                        final android.app.Activity a =
+                                (android.app.Activity) p.thisObject;
+                        if (!a.getPackageName().contains("daemonapp")) return;
+                        if (a.getClass().getName().contains("WebView")) return;
+                        a.getWindow().getDecorView().postDelayed(
+                                () -> scanVisibleCity(a), 650);
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedBridge.hookAllMethods(android.app.Activity.class,
+                    "dispatchTouchEvent", touch);
+            XposedBridge.hookAllMethods(android.app.Activity.class,
+                    "onResume", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        final android.app.Activity a =
+                                (android.app.Activity) p.thisObject;
+                        if (!a.getPackageName().contains("daemonapp")) return;
+                        if (a.getClass().getName().contains("WebView")) return;
+                        a.getWindow().getDecorView().postDelayed(
+                                () -> scanVisibleCity(a), 900);
+                    } catch (Throwable ignored) {}
+                }
+            });
+            Util.log("SamsungHook visible city installed");
+        } catch (Throwable t) {
+            Util.log("SamsungHook visible city install failed: " + t);
+        }
+    }
+
+    private static void scanVisibleCity(android.app.Activity a) {
+        try {
+            android.view.View root = a.getWindow().getDecorView();
+            int sw = root.getWidth();
+            String[] best = new String[1];
+            float[] bestScore = new float[]{-1};
+            scanCityViews(root, sw, best, bestScore);
+            if (best[0] != null && !best[0].equals(visibleCity)) {
+                visibleCity = best[0];
+                Util.log("samsung visibleCity=" + visibleCity);
+            }
+        } catch (Throwable t) {
+            Util.log("samsung visibleCity scan failed: " + t);
+        }
+    }
+
+    private static void scanCityViews(android.view.View v, int sw,
+                                      String[] best, float[] bestScore) {
+        try {
+            if (v instanceof android.widget.TextView && v.isShown()) {
+                CharSequence cs = ((android.widget.TextView) v).getText();
+                if (cs != null) {
+                    String t = cs.toString().trim();
+                    java.util.Set<String> known =
+                            new java.util.HashSet<>(CITY_COORDS.keySet());
+                    known.add("哈密市"); known.add("鄂州市");
+                    if (lastCurrentCity != null) known.add(lastCurrentCity);
+                    if (known.contains(t)) {
+                        android.graphics.Rect r = new android.graphics.Rect();
+                        if (v.getGlobalVisibleRect(r) && r.width() > 40
+                                && r.left >= 0 && r.right <= sw + 4
+                                && r.top < 700) {
+                            float score = ((android.widget.TextView) v)
+                                    .getTextSize() * 1000 - r.top;
+                            if (score > bestScore[0]) {
+                                bestScore[0] = score; best[0] = t;
+                            }
+                        }
+                    }
+                }
+            }
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++)
+                    scanCityViews(g.getChildAt(i), sw, best, bestScore);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void installDetailHook(ClassLoader cl) {
         try {
             Class<?> cls = Class.forName(
@@ -776,7 +875,54 @@ final class SamsungHook {
                 || (city != null && city.equals(lastCurrentCity));
         if (city != null && !city.isEmpty()) lastViewedCity = city;
         if (!isCurrent) {
-            Util.log("samsung detail skip non-current city=" + city + " locCls=" + locCls);
+            // v7.1.34: saved-city top was native clone (Hami -13 night
+            // at 14:06 vs OM -7.2). Inject OM nearest + today range.
+            try {
+                Context ctx = Util.currentContext();
+                double[] cc = city == null ? null : CITY_COORDS.get(city);
+                if (cc == null && city != null && city.contains("哈密"))
+                    cc = new double[]{42.83, 93.52};
+                if (cc == null && city != null && city.contains("鄂州"))
+                    cc = new double[]{30.39, 114.88};
+                JSONObject om = (ctx == null || cc == null) ? null
+                        : readOm(ctx, cc[0], cc[1]);
+                if (om != null) {
+                    long now = System.currentTimeMillis();
+                    JSONObject nearest = null; long bd = Long.MAX_VALUE;
+                    for (JSONObject o : omHourly(om)) {
+                        long d = Math.abs(o.optLong("epochMs") - now);
+                        if (d < bd) { bd = d; nearest = o; }
+                    }
+                    String today = java.time.LocalDate.now(
+                            java.time.ZoneId.of("Asia/Shanghai")).toString();
+                    JSONObject d0 = omDaily(om, today);
+                    if (nearest != null) {
+                        double tc = nearest.optDouble("tempC");
+                        Util.set(state, "currentTemp", fmtLike(
+                                Util.asString(Util.get(state, "currentTemp")), tc));
+                        Util.set(state, "currentTempInt", (int) Math.round(tc));
+                        if (nearest.has("feelsC")) Util.set(state,
+                                "feelsLikeTemp", fmtLike(Util.asString(
+                                        Util.get(state, "feelsLikeTemp")),
+                                        nearest.optDouble("feelsC")));
+                    }
+                    if (d0 != null) {
+                        Util.set(state, "maxTemp", fmtLike(
+                                Util.asString(Util.get(state, "maxTemp")),
+                                d0.optDouble("maxC")));
+                        Util.set(state, "minTemp", fmtLike(
+                                Util.asString(Util.get(state, "minTemp")),
+                                d0.optDouble("minC")));
+                    }
+                    Util.log("samsung detail saved injected city=" + city
+                            + " tempC=" + (nearest == null ? -999
+                                    : nearest.optDouble("tempC")));
+                } else {
+                    Util.log("samsung detail saved om pending city=" + city);
+                }
+            } catch (Throwable t) {
+                Util.log("samsung detail saved failed city=" + city + ": " + t);
+            }
             return;
         }
         JSONObject snap = freshSnapshot();
@@ -1090,8 +1236,25 @@ final class SamsungHook {
                     + (urlCoords == null ? "null"
                             : urlCoords[0] + "," + urlCoords[1])
                     + " il1=" + urlCurrentLoc
+                    + " visible=" + visibleCity
                     + " lastViewed=" + lastViewedCity);
-            if (urlCoords != null && !urlCurrentLoc) {
+            // v7.1.34: URL has no coords, same cityId all cities;
+            // on-screen city (touch scan) is authoritative.
+            if (visibleCity != null
+                    && !visibleCity.equals(lastCurrentCity)) {
+                viewedSaved = true;
+                city = visibleCity;
+                viewedCoords = CITY_COORDS.get(visibleCity);
+                if (viewedCoords == null && visibleCity.contains("哈密"))
+                    viewedCoords = new double[]{42.83, 93.52};
+                if (viewedCoords == null && visibleCity.contains("鄂州"))
+                    viewedCoords = new double[]{30.39, 114.88};
+            } else if (visibleCity != null
+                    && visibleCity.equals(lastCurrentCity)) {
+                viewedSaved = false; viewedCoords = null;
+                city = lastCurrentCity;
+            }
+            if (visibleCity == null && urlCoords != null && !urlCurrentLoc) {
                 String nearest = nearestCity(urlCoords[0], urlCoords[1]);
                 if (nearest != null
                         && !nearest.equals(lastCurrentCity)) {
@@ -1105,7 +1268,7 @@ final class SamsungHook {
                     viewedCoords = urlCoords;
                     if (lastViewedCity != null) city = lastViewedCity;
                 }
-            } else if (urlCoords == null && !urlCurrentLoc
+            } else if (visibleCity == null && urlCoords == null && !urlCurrentLoc
                     && lastViewedCity != null
                     && !lastViewedCity.equals(lastCurrentCity)) {
                 viewedSaved = true;
@@ -3632,8 +3795,12 @@ final class SamsungHook {
                     // current city (Ezhou showed dew -28/43%/1026).
                     // Inject OM tile indexes for this city.
                     if (cond != null && nearest != null) {
-                        List<Object> idxs = Util.asList(
-                                Util.get(cond, "indexList"));
+                      // v7.1.34: tiles render from curObs.indexList too
+                      // (visibility lesson); Hami tiles stayed clones
+                      // when only cond list injected. Do both lists.
+                      for (Object holder : new Object[]{cond, curObs}) {
+                        List<Object> idxs = holder == null ? null
+                                : Util.asList(Util.get(holder, "indexList"));
                         if (idxs != null) for (Object ix : idxs) {
                             if (ix == null) continue;
                             Object tp = Util.get(ix, "type");
@@ -3732,6 +3899,7 @@ final class SamsungHook {
                                 }
                             }
                         }
+                      }
                     }
                 }
                 // daily today precip = remaining hourly max
@@ -3785,6 +3953,16 @@ final class SamsungHook {
                         omDailyArr, epoch + 23L * 3600_000L);
                 dHit++;
             }
+            try {
+                List<Object> hh = Util.asList(
+                        Util.get(weather, "hourlyObservations"));
+                if (hh != null && !hh.isEmpty()) {
+                    Util.log("samsung saved hourly city=" + city
+                            + " n=" + hh.size()
+                            + " firstEpoch=" + obsEpochMs(hh.get(0))
+                            + " now=" + now);
+                }
+            } catch (Throwable ignored) {}
             Util.log("samsung saved city om injected city=" + city
                     + " lat=" + lat + " lon=" + lon
                     + " tempC=" + (nearest == null ? -999 : nearest.optDouble("tempC"))
