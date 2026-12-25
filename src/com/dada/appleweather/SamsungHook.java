@@ -563,6 +563,124 @@ final class SamsungHook {
         return daily.optJSONObject(0);
     }
 
+
+    // v7.1.29: Apple icon + sunrise/sunset drive Samsung icon/text/
+    // day-night. Native Samsung kept 多云 + night background at noon
+    // (server isDayOrNight preset sticks: isDay() only recomputes
+    // when ==3), while Apple said clear, sunrise 09:20 sunset 18:13
+    // Shanghai. iconNum table from IconProvider decompile:
+    // 0 sunny 1 clear 2 partly 3 partly-night 4 cloudy 5 fog 6 rain
+    // 9 thunder 13 snow 23 mostly-sunny 24 mostly-clear 25 mostly-cloudy.
+    private static long[] sunTimes(JSONArray daily, long epochMs) {
+        if (daily == null) return null;
+        long[] best = null; long bd = Long.MAX_VALUE;
+        for (int i = 0; i < daily.length(); i++) {
+            JSONObject d = daily.optJSONObject(i);
+            if (d == null) continue;
+            long rise = Util.parseEpochMs(d.optString("sunrise", null));
+            long set = Util.parseEpochMs(d.optString("sunset", null));
+            if (rise <= 0 || set <= rise) continue;
+            long mid = (rise + set) / 2;
+            long diff = Math.abs(mid - epochMs);
+            if (diff < bd) { bd = diff; best = new long[]{rise, set}; }
+        }
+        return best;
+    }
+
+    private static boolean appleIsDay(JSONArray daily, long epochMs,
+                                      String icon) {
+        long[] st = sunTimes(daily, epochMs);
+        if (st != null) return epochMs >= st[0] && epochMs <= st[1];
+        if (icon != null && icon.contains("night")) return false;
+        int h = java.time.Instant.ofEpochMilli(epochMs)
+                .atZone(java.time.ZoneId.of("Asia/Shanghai")).getHour();
+        return h >= 7 && h < 19;
+    }
+
+    private static int iconNumFor(String icon, double cloud, boolean isDay) {
+        String ic = icon == null ? "" : icon.toLowerCase(java.util.Locale.US);
+        if (ic.contains("thunder")) return 9;
+        if (ic.contains("hail")) return 29;
+        if (ic.contains("sleet")) return 28;
+        if (ic.contains("snow")) return 13;
+        if (ic.contains("rain") || ic.contains("shower")
+                || ic.contains("drizzle")) return 6;
+        if (ic.contains("fog") || ic.contains("haze")) return 5;
+        if (ic.contains("wind")) return 18;
+        if (ic.contains("partly")) return isDay ? 2 : 3;
+        if (ic.contains("cloud")) {
+            if (!Double.isNaN(cloud) && cloud <= 0.5) return isDay ? 25 : 26;
+            return 4;
+        }
+        // clear / sunny / unknown: cloud cover decides
+        if (!Double.isNaN(cloud) && cloud > 0.75) return 4;
+        if (!Double.isNaN(cloud) && cloud > 0.4) return isDay ? 25 : 26;
+        if (!Double.isNaN(cloud) && cloud > 0.15) return isDay ? 23 : 24;
+        return isDay ? 0 : 1;
+    }
+
+    private static String weatherTextFor(int iconNum) {
+        switch (iconNum) {
+            case 0: case 1: case 23: case 24: return "晴";
+            case 2: case 3: case 25: case 26: return "多云";
+            case 4: return "阴";
+            case 5: return "雾";
+            case 6: case 7: case 8: case 20: return "雨";
+            case 9: case 10: case 19: return "雷阵雨";
+            case 11: case 12: case 13: case 27: return "雪";
+            case 14: case 28: return "雨夹雪";
+            case 29: return "冰雹";
+            case 18: return "大风";
+            case 21: return "沙尘";
+            default: return "多云";
+        }
+    }
+
+    // v7.1.29 feels-like guard: Apple apparentTemperature includes
+    // solar gain, so sunny midday -16C air / -10C feels is real.
+    // But at night or under heavy cloud wind chill cannot make it
+    // warmer than air; clamp those (stale/mismatched icon cases).
+    private static double guardedFeels(JSONObject o, JSONArray daily,
+                                       long epochMs) {
+        double temp = o.optDouble("tempC");
+        double feels = o.optDouble("feelsC", temp);
+        if (feels <= temp) return feels;
+        String icon = o.optString("icon", "");
+        double cloud = o.has("cloudCover")
+                ? o.optDouble("cloudCover") : Double.NaN;
+        if (cloud > 1.5) cloud = cloud / 100.0;
+        boolean sunny = appleIsDay(daily, epochMs, icon)
+                && (Double.isNaN(cloud) || cloud <= 0.4)
+                && !icon.contains("cloud") && !icon.contains("rain")
+                && !icon.contains("snow") && !icon.contains("fog");
+        return sunny ? feels : temp;
+    }
+
+    private static void applyIconDayNight(Object condition, Object timeObj,
+                                          JSONObject o, JSONArray daily,
+                                          long epochMs) {
+        try {
+            String icon = o.optString("icon", "");
+            double cloud = o.has("cloudCover")
+                    ? o.optDouble("cloudCover") : Double.NaN;
+            if (cloud > 1.5) cloud = cloud / 100.0;
+            boolean isDay = appleIsDay(daily, epochMs, icon);
+            int iconNum = iconNumFor(icon, cloud, isDay);
+            if (condition != null) {
+                Util.set(condition, "iconNum", iconNum);
+                Util.set(condition, "weatherText", weatherTextFor(iconNum));
+            }
+            if (timeObj != null) {
+                long[] st = sunTimes(daily, epochMs);
+                if (st != null) {
+                    Util.set(timeObj, "sunRiseTime", st[0]);
+                    Util.set(timeObj, "sunSetTime", st[1]);
+                }
+                Util.set(timeObj, "isDayOrNight", isDay ? 1 : 2);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void injectDetail(Object state) {
         Object loc = Util.get(state, "locationInfoState");
         String locCls = loc == null ? "" : loc.getClass().getName();
@@ -584,7 +702,8 @@ final class SamsungHook {
         if (cur.has("feelsC")) {
             Util.set(state, "feelsLikeTemp",
                     fmtLike(Util.asString(Util.get(state, "feelsLikeTemp")),
-                            cur.optDouble("feelsC")));
+                            guardedFeels(cur, daily,
+                                    System.currentTimeMillis())));
         }
         // v2.0 (user): Apple daily high/low here too, align with iPhone
         // (supersedes v1.9 keep-native-range).
@@ -1029,8 +1148,11 @@ final class SamsungHook {
                         // must match tile: Apple current level.
                         bigVal = windLevel(cur.optDouble("windKmh", 0))
                                 + "级";
-                    } else if (kind.equals("visibility") && tileVal >= 30) {
-                        bigVal = "无限制";
+                    } else if (kind.equals("visibility")) {
+                        // v7.1.29: show Apple actual km (40km), not
+                        // Samsung tile cap "无限制" which contradicted
+                        // the fog alert on the same screen.
+                        bigVal = fmtNum(cur, "visibilityKm", " km");
                     } else {
                         bigVal = Math.round(tileVal) + unit;
                     }
@@ -1063,6 +1185,21 @@ final class SamsungHook {
                 row(h, "等级",
                     cur.optInt("uv", 0) <= 2 ? "最弱" : cur.optInt("uv", 0) <= 5 ? "弱"
                     : cur.optInt("uv", 0) <= 7 ? "中等" : "强");
+            }
+            if (kind.equals("visibility")) {
+                // Regional fog alert vs point visibility: explain,
+                // do not fake a low number Apple does not report.
+                try {
+                    java.io.File af = new java.io.File(
+                            ctx.getFilesDir(), "samsung_alerts.json");
+                    String at = new String(java.nio.file.Files
+                            .readAllBytes(af.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8);
+                    if (at.contains("大雾")) {
+                        row(h, "预警", "大雾预警生效中（区域预警）");
+                        row(h, "说明", "本地能见度为苹果源实测值");
+                    }
+                } catch (Throwable ignored) {}
             }
             if (kind.equals("humidity")) {
                 double dv = aqiCap == null ? Double.NaN
@@ -1116,7 +1253,8 @@ final class SamsungHook {
                     int lv = windLevel(cur.optDouble("windKmh", 0));
                     offset = windMid(lv) - pts.get(0)[1];
                 } else if (!Double.isNaN(tileVal) && !pts.isEmpty()
-                        && !kind.equals("uv")) {
+                        && !kind.equals("uv")
+                        && !kind.equals("visibility")) {
                     offset = tileVal - pts.get(0)[1];
                 }
                 double max = 0.001, min = Double.MAX_VALUE;
@@ -2101,8 +2239,51 @@ final class SamsungHook {
         if (condition != null) {
             Util.set(condition, "temp", (float) cur.optDouble("tempC"));
             if (cur.has("feelsC")) {
-                Util.set(condition, "feelsLikeTemp", (float) cur.optDouble("feelsC"));
+                Util.set(condition, "feelsLikeTemp", (float) guardedFeels(
+                        cur, daily, System.currentTimeMillis()));
             }
+            // v7.1.29: icon/text/day-night from Apple (was native
+            // 多云 + night background at noon, Apple clear)
+            applyIconDayNight(condition,
+                    currentObs == null ? null : Util.get(currentObs, "time"),
+                    cur, daily, System.currentTimeMillis());
+            try {
+                String nar0 = Util.asString(Util.get(condition, "narrative"));
+                String wt = weatherTextFor(iconNumFor(
+                        cur.optString("icon", ""),
+                        cur.has("cloudCover")
+                                ? (cur.optDouble("cloudCover") > 1.5
+                                        ? cur.optDouble("cloudCover") / 100.0
+                                        : cur.optDouble("cloudCover"))
+                                : Double.NaN,
+                        appleIsDay(daily, System.currentTimeMillis(),
+                                cur.optString("icon", ""))));
+                if (nar0 != null && !wt.isEmpty()) {
+                    String nar1 = nar0.replaceFirst(
+                            "当前(晴|多云|阴|雾|雨|雪|雷阵雨)",
+                            "当前" + wt);
+                    if (wt.equals("晴")) {
+                        nar1 = nar1.replace("一直多云", "一直晴")
+                                .replace("以多云为主", "以晴为主");
+                    }
+                    Util.set(condition, "narrative", nar1);
+                }
+            } catch (Throwable ignored) {}
+            // visibility tile = Apple actual km
+            try {
+                if (cur.has("visibilityKm")) {
+                    List<Object> idxs = Util.asList(
+                            Util.get(condition, "indexList"));
+                    if (idxs != null) for (Object ix : idxs) {
+                        if (ix == null) continue;
+                        Object tp = Util.get(ix, "type");
+                        int t = tp instanceof Number
+                                ? ((Number) tp).intValue() : -1;
+                        if (t == 24) Util.set(ix, "value",
+                                (float) cur.optDouble("visibilityKm"));
+                    }
+                }
+            } catch (Throwable ignored) {}
             if (daily != null && daily.length() > 0) {
                 JSONObject d0 = todayDaily(daily);
                 if (d0 != null) {
@@ -2396,8 +2577,11 @@ final class SamsungHook {
                     if (cond == null) continue;
                     Util.set(cond, "temp", (float) best.optDouble("tempC"));
                     if (best.has("feelsC")) {
-                        Util.set(cond, "feelsLikeTemp", (float) best.optDouble("feelsC"));
+                        Util.set(cond, "feelsLikeTemp", (float) guardedFeels(
+                                best, snap.optJSONArray("daily"), epoch));
                     }
+                    applyIconDayNight(cond, Util.get(obs, "time"), best,
+                            snap.optJSONArray("daily"), epoch);
                     if (hHit == 0) hFirst = "epoch=" + epoch + " tempC=" + best.optDouble("tempC");
                     hHit++;
                 }
@@ -2448,6 +2632,10 @@ final class SamsungHook {
                         }
                         if (day != null) Util.set(day, "minTemp", min);
                     }
+                    applyIconDayNight(day, null, match, daily,
+                            epoch + 12L * 3600_000L);
+                    applyIconDayNight(night, null, match, daily,
+                            epoch + 23L * 3600_000L);
                     if (dHit == 0) dFirst = "date=" + date
                             + " maxC=" + match.optDouble("maxC", Double.NaN)
                             + " minC=" + match.optDouble("minC", Double.NaN);
