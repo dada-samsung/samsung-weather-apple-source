@@ -548,17 +548,31 @@ final class SamsungHook {
     // Homepage top high/low used daily[0] (-8/-17) while the
     // \u4eca\u5929 row showed daily[1] (-12/-18): same screen, two
     // different days. Pick the entry matching the system date.
+    // v7.1.30: one date key for every daily consumer. Snapshot
+    // daily times carry +06 (Urumqi) offsets, so substring(0,10)
+    // can be yesterday in Shanghai; homepage picked Apple today
+    // (-13/-18) while 15-day list/detail missed the match and
+    // fell back to Open-Meteo (-12/-18). Parse epoch, key by
+    // Shanghai date everywhere.
+    private static String dailyDateKey(JSONObject d) {
+        if (d == null) return "";
+        String t = d.optString("time", "");
+        long ep = Util.parseEpochMs(t);
+        if (ep > 0) {
+            return java.time.Instant.ofEpochMilli(ep)
+                    .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                    .toLocalDate().toString();
+        }
+        return t.length() >= 10 ? t.substring(0, 10) : "";
+    }
+
     private static JSONObject todayDaily(JSONArray daily) {
         if (daily == null || daily.length() == 0) return null;
         String today = java.time.LocalDate.now(
-                java.time.ZoneId.systemDefault()).toString();
+                java.time.ZoneId.of("Asia/Shanghai")).toString();
         for (int i = 0; i < daily.length(); i++) {
             JSONObject d = daily.optJSONObject(i);
-            if (d == null) continue;
-            String t = d.optString("time", "");
-            if (t.length() >= 10 && t.substring(0, 10).equals(today)) {
-                return d;
-            }
+            if (d != null && dailyDateKey(d).equals(today)) return d;
         }
         return daily.optJSONObject(0);
     }
@@ -679,6 +693,37 @@ final class SamsungHook {
                 Util.set(timeObj, "isDayOrNight", isDay ? 1 : 2);
             }
         } catch (Throwable ignored) {}
+    }
+
+    // v7.1.30: homepage visibility tile still showed 无限制 with
+    // value=40 injected (v7.1.29): Samsung renders the tile from
+    // levelText (capped text), not value alone, and a second
+    // indexList hangs off currentObservation. Write actual km
+    // into every text-bearing field of both lists.
+    private static void setVisibilityTile(Object condition,
+                                          Object currentObs, double km) {
+        String txt = Math.round(km) + " km";
+        for (Object holder : new Object[]{condition, currentObs}) {
+            List<Object> idxs = holder == null ? null
+                    : Util.asList(Util.get(holder, "indexList"));
+            if (idxs == null) continue;
+            for (Object ix : idxs) {
+                if (ix == null) continue;
+                Object tp = Util.get(ix, "type");
+                int t = tp instanceof Number ? ((Number) tp).intValue() : -1;
+                if (t != 24) continue;
+                Util.set(ix, "value", (float) km);
+                Util.set(ix, "extra", (float) km);
+                Util.set(ix, "levelText", txt);
+                Util.set(ix, "text", txt);
+                Util.set(ix, "valueText", txt);
+                Util.set(ix, "unit", "km");
+                String ds = Util.asString(Util.get(ix, "description"));
+                if (ds == null || ds.contains("无限制")) {
+                    Util.set(ix, "description", txt);
+                }
+            }
+        }
     }
 
     private static void injectDetail(Object state) {
@@ -1003,12 +1048,14 @@ final class SamsungHook {
             if (daily != null) for (int i = 0; i < daily.length(); i++) {
                 JSONObject d = daily.optJSONObject(i);
                 if (d == null) continue;
-                String t = d.optString("time", "");
-                if (t.length() >= 10) appleByDate.put(t.substring(0, 10), d);
+                String k = dailyDateKey(d);
+                if (!k.isEmpty()) appleByDate.put(k, d);
             }
             for (int i = 0; i < 15; i++) {
                 String date = start.plusDays(i).toString();
-                JSONObject d = appleByDate.get(date);
+                // v7.1.30: first row is exactly homepage todayDaily
+                JSONObject d = i == 0 ? todayDaily(daily)
+                        : appleByDate.get(date);
                 JSONObject o = omDaily(om, date);
                 JSONObject use = d != null ? d : o;
                 if (use == null) continue;
@@ -2269,19 +2316,12 @@ final class SamsungHook {
                     Util.set(condition, "narrative", nar1);
                 }
             } catch (Throwable ignored) {}
-            // visibility tile = Apple actual km
+            // visibility tile = Apple actual km (v7.1.30 both lists
+            // + levelText, was still 无限制 with value only)
             try {
                 if (cur.has("visibilityKm")) {
-                    List<Object> idxs = Util.asList(
-                            Util.get(condition, "indexList"));
-                    if (idxs != null) for (Object ix : idxs) {
-                        if (ix == null) continue;
-                        Object tp = Util.get(ix, "type");
-                        int t = tp instanceof Number
-                                ? ((Number) tp).intValue() : -1;
-                        if (t == 24) Util.set(ix, "value",
-                                (float) cur.optDouble("visibilityKm"));
-                    }
+                    setVisibilityTile(condition, currentObs,
+                            cur.optDouble("visibilityKm"));
                 }
             } catch (Throwable ignored) {}
             if (daily != null && daily.length() > 0) {
@@ -2597,11 +2637,12 @@ final class SamsungHook {
                     String date = java.time.Instant.ofEpochMilli(epoch)
                             .atZone(zone).toLocalDate().toString();
                     JSONObject match = null;
-                    for (int i = 0; i < daily.length(); i++) {
+                    // v7.1.30: today row = homepage todayDaily exactly
+                    String todayStr = java.time.LocalDate.now(zone).toString();
+                    if (date.equals(todayStr)) match = todayDaily(daily);
+                    if (match == null) for (int i = 0; i < daily.length(); i++) {
                         JSONObject d = daily.optJSONObject(i);
-                        if (d == null) continue;
-                        String t = d.optString("time", "");
-                        if (t.length() >= 10 && t.substring(0, 10).equals(date)) {
+                        if (d != null && dailyDateKey(d).equals(date)) {
                             match = d; break;
                         }
                     }
@@ -3015,7 +3056,7 @@ final class SamsungHook {
                         + "wind_speed_10m,wind_gusts_10m,uv_index,"
                         + "wind_direction_10m,weather_code"
                         + "&daily=temperature_2m_max,temperature_2m_min,"
-                        + "precipitation_probability_max,uv_index_max,sunrise,sunset"
+                        + "precipitation_probability_max,uv_index_max,sunrise,sunset,weather_code"
                         + "&past_days=1&forecast_days=16&timezone=Asia%2FShanghai";
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                         new java.net.URL(url).openConnection();
@@ -3059,6 +3100,8 @@ final class SamsungHook {
                 if (sr != null && !sr.isNull(i)) o.put("sunrise", sr.optString(i));
                 JSONArray ss = d.optJSONArray("sunset");
                 if (ss != null && !ss.isNull(i)) o.put("sunset", ss.optString(i));
+                JSONArray wc = d.optJSONArray("weather_code");
+                if (wc != null && !wc.isNull(i)) o.put("wcode", wc.optDouble(i));
                 return o;
             }
         } catch (Throwable ignored) {}
@@ -3149,6 +3192,38 @@ final class SamsungHook {
         return "多云";
     }
 
+    // v7.1.30: saved-city day/night. OM daily as JSONArray for
+    // sunTimes/appleIsDay (sunrise/sunset offset-less Shanghai,
+    // Util.parseEpochMs now handles), wcode -> Apple-style icon
+    // name for iconNumFor.
+    private static JSONArray omDailyAll(JSONObject om) {
+        JSONArray out = new JSONArray();
+        try {
+            JSONObject d = om == null ? null : om.optJSONObject("daily");
+            JSONArray times = d == null ? null : d.optJSONArray("time");
+            if (times != null) for (int i = 0; i < times.length(); i++) {
+                JSONObject o = omDaily(om, times.optString(i));
+                if (o != null) out.put(o);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static JSONObject iconObjForWcode(double code) {
+        JSONObject o = new JSONObject();
+        try {
+            int c = (int) Math.round(code);
+            String icon = c == 0 ? "clear"
+                    : c <= 2 ? "partly-cloudy"
+                    : c == 3 ? "cloudy"
+                    : (c == 45 || c == 48) ? "fog"
+                    : (c >= 71 && c <= 77) || c == 85 || c == 86 ? "snow"
+                    : c >= 95 ? "thunderstorm" : "rain";
+            o.put("icon", icon);
+        } catch (Throwable ignored) {}
+        return o;
+    }
+
     // v7.1.15 saved city: real OM data, not cloned current-city rows
     private static void injectSavedCity(Context ctx, Object weather,
                                         String city, double lat, double lon) {
@@ -3179,6 +3254,19 @@ final class SamsungHook {
             Object cond = curObs == null ? null : Util.get(curObs, "condition");
             JSONObject d0 = omDaily(om, today);
             JSONObject dy = omDaily(om, yday);
+            JSONArray omDailyArr = omDailyAll(om);
+            // v7.1.30: saved cities kept noon night background
+            // (day/night injection only covered current city).
+            if (cond != null && nearest != null) {
+                applyIconDayNight(cond,
+                        curObs == null ? null : Util.get(curObs, "time"),
+                        iconObjForWcode(nearest.optDouble("wcode", -1)),
+                        omDailyArr, now);
+                if (nearest.has("visibilityKm")) {
+                    setVisibilityTile(cond, curObs,
+                            nearest.optDouble("visibilityKm"));
+                }
+            }
             if (cond != null && nearest != null) {
                 Util.set(cond, "temp", (float) nearest.optDouble("tempC"));
                 if (nearest.has("feelsC")) {
@@ -3213,6 +3301,9 @@ final class SamsungHook {
                 }
                 if (best.has("precipProb")) setPrecipIndex(c, best.optDouble("precipProb"));
                 setWindIndex(c, best);
+                applyIconDayNight(c, Util.get(obs, "time"),
+                        iconObjForWcode(best.optDouble("wcode", -1)),
+                        omDailyArr, epoch);
                 hHit++;
             }
             // v7.1.16 per-city narrative + wind + precip align:
@@ -3335,6 +3426,12 @@ final class SamsungHook {
                     Util.set(night, "maxTemp", max);
                     if (!isToday && m.has("precipProb")) setPrecipIndex(night, m.optDouble("precipProb"));
                 }
+                applyIconDayNight(day, null,
+                        iconObjForWcode(m.optDouble("wcode", -1)),
+                        omDailyArr, epoch + 12L * 3600_000L);
+                applyIconDayNight(night, null,
+                        iconObjForWcode(m.optDouble("wcode", -1)),
+                        omDailyArr, epoch + 23L * 3600_000L);
                 dHit++;
             }
             Util.log("samsung saved city om injected city=" + city

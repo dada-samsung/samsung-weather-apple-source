@@ -149,6 +149,14 @@ final class Util {
         } catch (Throwable ignored) {}
         try { return java.time.Instant.parse(s.trim()).toEpochMilli(); } catch (Throwable ignored) {}
         try { return java.time.OffsetDateTime.parse(s.trim()).toInstant().toEpochMilli(); } catch (Throwable ignored) {}
+        // v7.1.30: Open-Meteo sunrise/sunset are offset-less local
+        // times (timezone=Asia/Shanghai in request); parse as such
+        // so saved-city day/night injection can use them.
+        try {
+            return java.time.LocalDateTime.parse(s.trim())
+                    .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                    .toInstant().toEpochMilli();
+        } catch (Throwable ignored) {}
         return 0L;
     }
 }
